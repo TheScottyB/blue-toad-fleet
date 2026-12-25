@@ -19,7 +19,9 @@ def utc_now() -> str:
 
 
 def _safe_id(value: str, field: str) -> str:
-    value = (value or "").strip().lower()
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    value = value.strip().lower()
     if not _ID.fullmatch(value):
         raise ValueError(
             f"{field} must start with a letter or number and contain only "
@@ -86,7 +88,9 @@ class CycleRequest:
     def __post_init__(self):
         object.__setattr__(self, "cycle_id", _safe_id(self.cycle_id, "cycle_id"))
         object.__setattr__(self, "shop_id", _safe_id(self.shop_id, "shop_id"))
-        listing = (self.listing_id or "").strip()
+        if not isinstance(self.listing_id, str):
+            raise ValueError("listing_id must be a string")
+        listing = self.listing_id.strip()
         if not listing or len(listing) > 128 or "/" in listing or ".." in listing:
             raise ValueError("listing_id is missing or unsafe")
         object.__setattr__(self, "listing_id", listing)
@@ -111,6 +115,10 @@ class CycleRequest:
             raise ValueError("auto_send_threshold must be between zero and budget_cap")
         object.__setattr__(self, "budget_cap", float(self.budget_cap))
         object.__setattr__(self, "auto_send_threshold", float(self.auto_send_threshold))
+        if not isinstance(self.created_at, str):
+            raise ValueError("created_at must be a string")
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise ValueError("source must be a non-empty string")
         if not self.created_at:
             object.__setattr__(self, "created_at", utc_now())
 
@@ -123,20 +131,40 @@ class CycleRequest:
 
     @classmethod
     def from_dict(cls, raw: dict) -> "CycleRequest":
+        if not isinstance(raw, dict):
+            raise ValueError("cycle request must be a JSON object")
+
+        def _opt_text(key: str, default: str) -> str:
+            val = raw.get(key)
+            if val is None or val == "":
+                return default
+            if not isinstance(val, str):
+                raise ValueError(f"{key} must be a string")
+            return val
+
+        listing_id = raw["listing_id"]
+        if not isinstance(listing_id, str):
+            raise ValueError("listing_id must be a string")
+        raw_budget = raw.get("budget_cap", 600.0)
+        if isinstance(raw_budget, bool):
+            raise ValueError("budget_cap must be a finite number")
+        raw_threshold = raw.get("auto_send_threshold", 35.0)
+        if isinstance(raw_threshold, bool):
+            raise ValueError("auto_send_threshold must be a finite number")
         return cls(
             cycle_id=raw["cycle_id"],
-            listing_id=str(raw["listing_id"]),
+            listing_id=listing_id,
             auction_title=raw["auction_title"],
             auction_date=raw["auction_date"],
             timezone_name=raw["timezone_name"],
             venue=raw["venue"],
             deadline=raw["deadline"],
-            shop_id=raw.get("shop_id") or "richmond-general",
-            budget_cap=float(raw.get("budget_cap", 600.0)),
-            auto_send_threshold=float(raw.get("auto_send_threshold", 35.0)),
-            email_to=raw.get("email_to") or "info@bluetoadauctions.com",
-            created_at=raw.get("created_at") or "",
-            source=raw.get("source") or "sanctioned-gallery-drop",
+            shop_id=_opt_text("shop_id", "richmond-general"),
+            budget_cap=float(raw_budget),
+            auto_send_threshold=float(raw_threshold),
+            email_to=_opt_text("email_to", "info@bluetoadauctions.com"),
+            created_at=_opt_text("created_at", ""),
+            source=_opt_text("source", "sanctioned-gallery-drop"),
         )
 
 
@@ -151,8 +179,20 @@ class CycleStatus:
     artifacts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.state not in CYCLE_STATES:
+        if not isinstance(self.state, str) or self.state not in CYCLE_STATES:
             raise ValueError(f"invalid cycle state: {self.state}")
+        for field_name in ("cycle_id", "shop_id", "updated_at"):
+            val = getattr(self, field_name)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"{field_name} must be a non-empty string")
+        if not isinstance(self.detail, str):
+            raise ValueError("detail must be a string")
+        if self.operation_name is not None and not isinstance(self.operation_name, str):
+            raise ValueError("operation_name must be a string")
+        if not isinstance(self.artifacts, tuple) or any(
+            not isinstance(item, str) for item in self.artifacts
+        ):
+            raise ValueError("artifacts must be a tuple of strings")
 
     def as_dict(self) -> dict:
         data = asdict(self)
@@ -180,12 +220,31 @@ class CycleStatus:
 
     @classmethod
     def from_dict(cls, raw: dict) -> "CycleStatus":
+        if not isinstance(raw, dict):
+            raise ValueError("cycle status must be a JSON object")
+        raw_detail = raw.get("detail")
+        if raw_detail is None:
+            detail = ""
+        elif isinstance(raw_detail, str):
+            detail = raw_detail
+        else:
+            raise ValueError("detail must be a string")
+        raw_artifacts = raw.get("artifacts")
+        if raw_artifacts is None:
+            artifacts: tuple[str, ...] = ()
+        elif isinstance(raw_artifacts, (list, tuple)):
+            for item in raw_artifacts:
+                if not isinstance(item, str):
+                    raise ValueError("artifacts entries must be strings")
+            artifacts = tuple(raw_artifacts)
+        else:
+            raise ValueError("artifacts must be a list of strings")
         return cls(
             state=raw["state"],
             cycle_id=raw["cycle_id"],
             shop_id=raw["shop_id"],
             updated_at=raw["updated_at"],
-            detail=raw.get("detail") or "",
+            detail=detail,
             operation_name=raw.get("operation_name"),
-            artifacts=tuple(raw.get("artifacts") or ()),
+            artifacts=artifacts,
         )

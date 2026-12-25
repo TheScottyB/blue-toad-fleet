@@ -33,6 +33,16 @@ of magnitude.
 """
 
 
+def _coerce_seq(pid: str, member_seqs: dict[str, int]) -> int | None:
+    if pid in member_seqs:
+        return member_seqs[pid]
+    if pid.isdigit():
+        return int(pid)
+    if pid.startswith("BT-") and pid[3:].isdigit():
+        return int(pid[3:])
+    return None
+
+
 def closure_pairs(seats: list[Seat], gap: int = CLOSURE_GAP,
                   sequences: dict[str, int] | None = None) -> list[tuple[str, int, int]]:
     """(lot_id, anchor_seq, return_seq) for every walk return inside a seat.
@@ -43,11 +53,19 @@ def closure_pairs(seats: list[Seat], gap: int = CLOSURE_GAP,
     """
     out: list[tuple[str, int, int]] = []
     for seat in seats:
-        seqs = sorted(
-            sequences[pid] if sequences else int(pid)
-            for pid in seat.photo_ids
-            if sequences is None or pid in sequences
-        )
+        if sequences is not None:
+            seqs = sorted(
+                sequences[pid]
+                for pid in seat.photo_ids
+                if pid in sequences
+            )
+        else:
+            member_seqs = {m.photo_id: m.sequence for m in seat.members}
+            seqs = sorted(
+                seq
+                for pid in seat.photo_ids
+                if (seq := _coerce_seq(pid, member_seqs)) is not None
+            )
         if len(seqs) < 2:
             continue
         anchor = seqs[0]

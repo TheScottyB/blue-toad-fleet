@@ -4,7 +4,9 @@ Probed 2026-08-21 against Vertex project `threebatdrone-prod-420`, `location="gl
 This file supersedes the probe's original scratchpad write-up, which was reviewed
 externally on 2026-08-21 and found to overstate two of its numbers. **Corrections
 from that review are marked inline and carried into every figure below.** The
-re-analysis is reproducible from `scripts/probes/`.
+re-analysis scripts (`scripts/probes/` `[archived on tag archive-2026-11-22]`,
+removed from `master` in `2368042`) preserve provenance for the benchmark tables
+below.
 
 ---
 
@@ -47,7 +49,7 @@ stretched vertically by 900/896 while the bicubic arm, already 4:3, was not. Tha
 asymmetry favoured bicubic and its size was never quantified.
 
 Re-scored on the common 4:3-cropped region at 1200x896, every arm cropped
-identically (`scripts/probes/rescore_upscaling.py`):
+identically (`scripts/probes/rescore_upscaling.py` `[archived on tag archive-2026-11-22]`):
 
 | Model | PSNR Δ vs bicubic (as-shipped) | PSNR Δ (aspect-preserving) | SSIM Δ (aspect-preserving) |
 |---|---|---|---|
@@ -130,7 +132,7 @@ BT-002 (jewelry): `marks_observed` is empty at all three resolutions — going
 ### What this sample cannot tell you — and the review was right about it
 
 Each arm is **one call at `temperature=0.1` with no seed**
-(`src/appraiser/engine.py:201`). Nine single stochastic samples cannot estimate how
+(`src/appraiser/engine.py`, `appraise_lot`, `temperature=0.1`). Nine single stochastic samples cannot estimate how
 *often* a given arm fabricates or drops a marking. This section is evidence that
 fabrication **can** propagate into a record undetected — which under the zero-tolerance
 rule above is sufficient — and it is **not** an estimate of a fabrication rate.
@@ -159,7 +161,7 @@ near-duplicate matching.
 
 The original probe compared only against dHash. dHash is a *near-duplicate* hash and
 is the wrong tool for "same room, different framing", so beating it says little. Two
-harder baselines were added on review (`scripts/probes/task3_baselines.py`):
+harder baselines were added on review (`scripts/probes/task3_baselines.py` `[archived on tag archive-2026-11-22]`):
 
 - **seq** — rank purely by |sequence difference|. If a photographer shoots a zone in
   one pass, frame proximity alone is a strong room-graph signal.
@@ -252,13 +254,15 @@ these models needs backoff built in from the start.
 1. **The repeat run has not happened** — one stochastic sample per arm, as above.
 2. **11 of 14 Task-3 pairs rest on the caption**, not on visual confirmation.
 
-The SSIM implementation is now validated against the exact constant-field
+The SSIM implementation was validated against the exact constant-field
 closed form of the Wang et al. equation at 1e-12 tolerance
-(`artifacts/signature_upscale_probe/ssim_reference_fixture.json`, enforced by
-`tests/test_capability_probes.py`). The embedding baseline runner now consumes the
-committed `embeddings.json`, records its input hashes, and fails with a recovery
-command if the sanctioned image cache is incomplete; it no longer depends on an
-uncommitted NPZ.
+(`artifacts/signature_upscale_probe/ssim_reference_fixture.json` and
+`tests/test_capability_probes.py` `[archived on tag archive-2026-11-22]`). Current
+embedding, spatial, and appraisal behavior and contracts are covered by
+`tests/test_embed_cache.py`, `tests/test_spatial.py`, and `tests/test_appraiser.py`.
+The embedding baseline runner consumes the committed `embeddings.json`, records
+its input hashes, and fails with a recovery command if the sanctioned image cache
+is incomplete; it no longer depends on an uncommitted NPZ.
 
 ## What follows from this
 

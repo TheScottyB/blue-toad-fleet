@@ -20,6 +20,7 @@
 docs/screenshots/
 docs/*.png
 artifacts/
+media/
 
 # Runtime image endpoints need exactly these tracked candidate photos.
 !data/aug22_gallery_4160518/images/

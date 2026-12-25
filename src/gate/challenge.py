@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Iterable, Mapping
 
 
 _LOT_ID = re.compile(r"^BT-\d{3,}$")
@@ -118,58 +117,6 @@ class ChallengeFacts:
             f"({self.caption}) is currently allocated at ${self.max_bid:,.2f}. "
             f"Evidence revision {self.evidence.revision} is attached."
         )
-
-
-def select_challenge(
-    decisions: Iterable,
-    captions: Mapping[str, str],
-    standing_rules: Iterable,
-    evidence_by_lot: Mapping[str, ChallengeEvidence],
-    *,
-    cycle_id: str,
-    manifest_sha256: str,
-) -> ChallengeFacts | None:
-    """Return the first exact, current rule/decision conflict in stable order."""
-    rules = sorted(
-        (
-            rule for rule in standing_rules
-            if "skip" in str(getattr(rule, "answer", "")).lower()
-        ),
-        key=lambda rule: (
-            str(getattr(rule, "category", "")),
-            str(getattr(rule, "kind", "")),
-            str(getattr(rule, "answer", "")),
-        ),
-    )
-    allocated = sorted(
-        (decision for decision in decisions if decision.allocated and decision.max_bid),
-        key=lambda decision: decision.lot_id,
-    )
-    for rule in rules:
-        for decision in allocated:
-            if decision.category.casefold() != str(rule.category).casefold():
-                continue
-            evidence = evidence_by_lot.get(decision.lot_id)
-            if evidence is None:
-                continue
-            if (
-                evidence.cycle_id != cycle_id
-                or evidence.manifest_sha256 != manifest_sha256
-            ):
-                continue
-            rule_kind = getattr(getattr(rule, "kind", ""), "value", getattr(rule, "kind", ""))
-            return ChallengeFacts(
-                rule_id=f"{rule_kind}:{rule.category}",
-                skip_rule=str(rule.answer),
-                category=str(rule.category),
-                lot_id=decision.lot_id,
-                caption=captions.get(decision.lot_id) or decision.category,
-                current_decision="ALLOCATED",
-                max_bid=float(decision.max_bid),
-                evidence=evidence,
-                selection_reason="allocated lot conflicts with an exact standing SKIP rule",
-            )
-    return None
 
 
 def challenge_text_is_trusted(text: str | None, facts: ChallengeFacts) -> bool:

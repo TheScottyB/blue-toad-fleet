@@ -21,7 +21,7 @@ from src.appraiser.images import ImageTooSmall, assert_appraisal_grade
 from src.bidmath import (
     BidMechanic, CompEstimate, Confidence, Decision, Lot, Priority,
     all_in_cost, allocate, clerk_directive, elect, mechanic_from_ruling,
-    price_lot, remainder_opportunity, summarize, units_committed,
+    price_lot, remainder_opportunity, summarize,
 )
 
 

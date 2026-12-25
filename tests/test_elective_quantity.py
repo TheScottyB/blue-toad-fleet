@@ -25,8 +25,8 @@ already appraised, and the sheet has never once looked at it.
 import pytest
 
 from src.bidmath import (
-    BID_INCREMENT, BidMechanic, CompEstimate, Confidence, Decision, Lot,
-    Priority, all_in_cost, allocate, clerk_directive, elect, price_lot,
+    BidMechanic, CompEstimate, Confidence, Decision, Lot,
+    all_in_cost, allocate, clerk_directive, elect, price_lot,
     remainder_opportunity, summarize, units_committed,
 )
 

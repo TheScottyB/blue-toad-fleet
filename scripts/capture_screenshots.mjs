@@ -1,8 +1,38 @@
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'fs';
-import { dirname, join } from 'path';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { tmpdir } from 'os';
+import { fileURLToPath } from 'url';
 import { chromium } from 'playwright';
-import { checkedGoto, projectPath } from './video_recording.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+function projectPath(value) {
+  return isAbsolute(value) ? value : resolve(REPO_ROOT, value);
+}
+
+async function checkedGoto(page, targetUrl, options = {}) {
+  const {
+    waitUntil = 'networkidle',
+    timeout = 120000,
+    expectedMarkers = [],
+  } = options;
+  const response = await page.goto(targetUrl, { waitUntil, timeout });
+  if (response && !response.ok()) {
+    throw new Error(`navigation failed with HTTP ${response.status()} for ${targetUrl}`);
+  }
+  const text = (await page.evaluate(() => (document.body ? document.body.innerText : ''))).toLowerCase();
+  for (const marker of ['captcha', 'verify you are human', 'sign in to continue', 'access denied']) {
+    if (text.includes(marker)) {
+      throw new Error(`unexpected challenge/gate page (${marker}) at ${targetUrl}`);
+    }
+  }
+  for (const required of expectedMarkers) {
+    if (!text.includes(String(required).toLowerCase())) {
+      throw new Error(`expected marker missing (${required}) at ${targetUrl}`);
+    }
+  }
+  return response;
+}
 
 const url = process.env.BTF_URL || 'https://blue-toad-fleet-u5gvrqwvua-uc.a.run.app';
 const shots = [
@@ -56,7 +86,14 @@ try {
     completed.push([partial, destination]);
   }
   for (const [partial, destination] of completed) {
-    renameSync(partial, destination);
+    const staged = join(dirname(destination), `.${basename(destination)}.${process.pid}.tmp`);
+    try {
+      copyFileSync(partial, staged);
+      renameSync(staged, destination);
+    } catch (err) {
+      rmSync(staged, { force: true });
+      throw err;
+    }
     console.log(`wrote ${destination}`);
   }
 } finally {

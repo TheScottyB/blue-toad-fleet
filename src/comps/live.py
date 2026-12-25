@@ -42,6 +42,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 try:
     import fcntl as _fcntl
@@ -454,7 +455,12 @@ excluded from the priced band. Judge ONLY from the title text given; invent \
 nothing."""
 
 
-def select_comps(identification: str, titles: list[str]):
+def select_comps(
+    identification: str,
+    titles: list[str],
+    *,
+    telemetry: Any | None = None,
+):
     """Per-title comp verdicts from the appraisal-tier model, or None.
 
     None means the selection could not be made (no client, call failed,
@@ -468,11 +474,12 @@ def select_comps(identification: str, titles: list[str]):
         from src.appraiser.schema import to_vertex
         from google.genai import types
 
-        engine = AppraisalEngine()
+        engine = AppraisalEngine(telemetry=telemetry)
         if engine.client is None:
             return None
         listing_block = "\n".join(f"{i}: {t}" for i, t in enumerate(titles))
-        resp = engine.client.models.generate_content(
+        resp = engine._generate(
+            stage="comps.select",
             model=engine.appraisal_model,
             contents=[f"THE ITEM:\n{identification}\n\nTHE LISTINGS:\n{listing_block}"],
             config=types.GenerateContentConfig(
@@ -485,7 +492,8 @@ def select_comps(identification: str, titles: list[str]):
         verdicts = json.loads(resp.text)["verdicts"]
         by_index = {v["index"]: v for v in verdicts if 0 <= v["index"] < len(titles)}
         return [by_index.get(i) for i in range(len(titles))]
-    except Exception:
+    except Exception as exc:
+        print(f"[!] select_comps failed ({type(exc).__name__}): {exc}", file=sys.stderr)
         return None
 
 
@@ -556,7 +564,7 @@ def write_evidence(m: Market, evidence_dir: Path, query: str,
     out: dict = {"api_responses": files}
     if screenshots:
         try:
-            from scripts.cdp_capture import capture
+            from src.comps.cdp import capture
             sold_png = evidence_dir / "sold_365d.png"
             active_png = evidence_dir / "active.png"
             asyncio.run(capture(research_page_url(query, "SOLD", condition_id),
@@ -584,7 +592,8 @@ def comp_report(identification: str, query: str,
                 evidence_dir: Path | None = None,
                 condition_id: int | None = None,
                 screenshots: bool = False,
-                include_rows: bool = False) -> dict:
+                include_rows: bool = False,
+                telemetry: Any | None = None) -> dict:
     """The whole read for one lot: absorption, screened comps with prices
     and links, comp-only price stats, active competition, proof.
 
@@ -607,8 +616,15 @@ def comp_report(identification: str, query: str,
         **_market_figures(m, condition_id),
     }
 
-    verdicts = select_comps(identification, [r.title for r in sold.rows]) \
-        if sold.rows else None
+    if sold.rows:
+        titles = [r.title for r in sold.rows]
+        verdicts = (
+            select_comps(identification, titles, telemetry=telemetry)
+            if telemetry is not None
+            else select_comps(identification, titles)
+        )
+    else:
+        verdicts = None
     screened = verdicts is not None and not any(v is None for v in verdicts)
     if not screened:
         # A hole means the model never judged that row. A partially screened

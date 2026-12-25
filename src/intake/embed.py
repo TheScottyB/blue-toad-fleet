@@ -9,8 +9,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from src.intake.spatial import reshoot_edges
-
 # Process memo: GET / must not recompute 462×462 3072-d cosine every request.
 # Keyed by cache path + mtime/size + id maps so a rewritten file recomputes.
 _EDGE_MEMO: dict[tuple, set] = {}

@@ -321,6 +321,7 @@ def snap_to_increment(amount: float, increment: float = BID_INCREMENT) -> float:
         or isinstance(increment, bool)
         or not math.isfinite(amount)
         or not math.isfinite(increment)
+        or amount < 0
         or increment <= 0
     ):
         raise ValueError("bid amount and increment must be positive finite numbers")

@@ -1,5 +1,5 @@
 import pytest
-from src.intake import GalleryDrop, parse_drop, plan_fanout
+from src.intake import parse_drop, plan_fanout
 from src.intake.manifest import clean_caption, lot_number_from
 
 

@@ -1,8 +1,8 @@
 # The Broker — design, written before the code
 
-A judge who opens the repo will check whether "scoped, short-lived, revocable
-grants" is a design or a slogan. This is the design. If the implementation
-drifts from it, the README claim comes out.
+**Status: Design Proposal (Unimplemented)** — No Broker service, Firestore policy/denylist table, or Cloud KMS grant-minting code exists in this repository. Runtime deployments currently use Secret Manager (`OPERATOR_TOKEN`) and GCP service-account IAM (`infra/deploy.sh`, `docs/CLOUD_CYCLES.md`).
+
+This document records the intended design for a credential-proxy Broker so any future implementation stays bounded by explicit scope, expiry, and revocation properties rather than handing raw upstream tokens to agents.
 
 ## What it is not
 

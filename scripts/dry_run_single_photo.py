@@ -28,6 +28,7 @@ import json
 import re
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -35,8 +36,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.cache_gallery import _PHOTO_PATTERN, _atomic_write
-from scripts.run_vertex_pipeline import DEFAULT_STANDING_RULES, REFERENCE_COMPS
+from scripts.cache_gallery import (
+    _PHOTO_PATTERN, _atomic_write, _is_waf_challenge, _read_bounded,
+    _validate_https_host,
+)
+from src.pipeline import DEFAULT_STANDING_RULES, REFERENCE_COMPS
 from src.appraisal import build_queue
 from src.appraiser import AppraisalEngine
 from src.appraiser.images import assert_appraisal_grade, image_dimensions
@@ -51,6 +55,10 @@ from src.intake.manifest import (TriagedPhoto, clean_caption, group_into_lots,
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/127.0 Safari/537.36")
+_AZ_HOSTS = frozenset({"www.auctionzip.com", "auctionzip.com", "content.auctionzip.com"})
+_ES_IMAGE_HOSTS = frozenset({"picturescdn.estatesales.net"})
+_MAX_HTML_BYTES = 16 * 1024 * 1024
+_MAX_IMAGE_BYTES = 32 * 1024 * 1024
 
 
 class WafChallenge(RuntimeError):
@@ -63,18 +71,31 @@ def bar(n, title):
     print(f"\n{'=' * 78}\n[STAGE {n}] {title}\n{'=' * 78}")
 
 
-def fetch(url, referer="https://www.auctionzip.com/", timeout=30):
-    req = urllib.request.Request(url, headers={
+def fetch(
+    url,
+    referer="https://www.auctionzip.com/",
+    timeout=30,
+    *,
+    allowed_hosts=_AZ_HOSTS,
+    max_bytes=_MAX_IMAGE_BYTES,
+    opener=urllib.request.urlopen,
+):
+    verified = _validate_https_host(url, allowed_hosts, "AuctionZip")
+    req = urllib.request.Request(verified, headers={
         "User-Agent": UA,
         "Referer": referer,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     })
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read()
-        if resp.headers.get("x-amzn-waf-action") == "challenge" or resp.status == 202:
-            raise WafChallenge(f"WAF challenge on {url} (HTTP {resp.status})")
-        return body
+    with opener(req, timeout=timeout) as resp:
+        final_url = getattr(resp, "geturl", lambda: None)()
+        if isinstance(final_url, str):
+            _validate_https_host(final_url, allowed_hosts, "redirected AuctionZip")
+        if _is_waf_challenge(resp):
+            raise WafChallenge(
+                f"WAF challenge on {verified} (HTTP {getattr(resp, 'status', '?')})"
+            )
+        return _read_bounded(resp, max_bytes)
 
 
 def panel_url(listing):
@@ -102,7 +123,7 @@ def row_for_sequence(panel_html, seq):
     return None, None
 
 
-def estatesales_image(seq, data_dir):
+def estatesales_image(seq, data_dir, *, opener=urllib.request.urlopen):
     """
     (bytes, url) for the estatesales copy of an AuctionZip sequence, or None.
 
@@ -124,9 +145,21 @@ def estatesales_image(seq, data_dir):
     cache = Path(data_dir) / "estatesales_images" / f"order{row['es_order']:03d}.jpg"
     if cache.is_file() and cache.stat().st_size > 0:
         return cache.read_bytes(), row["es_url"]
-    req = urllib.request.Request(row["es_url"], headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = resp.read()
+    verified_url = _validate_https_host(
+        row["es_url"], _ES_IMAGE_HOSTS, "EstateSales image",
+    )
+    req = urllib.request.Request(verified_url, headers={"User-Agent": UA})
+    with opener(req, timeout=60) as resp:
+        final_url = getattr(resp, "geturl", lambda: None)()
+        if isinstance(final_url, str):
+            _validate_https_host(
+                final_url, _ES_IMAGE_HOSTS, "redirected EstateSales image",
+            )
+        if _is_waf_challenge(resp):
+            raise WafChallenge(
+                f"WAF challenge on {verified_url} (HTTP {getattr(resp, 'status', '?')})"
+            )
+        data = _read_bounded(resp, _MAX_IMAGE_BYTES)
     assert_appraisal_grade(data, lot_id=f"DRY-RUN-{seq}")
     cache.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(cache, data)
@@ -140,7 +173,9 @@ def resolve_photo(listing, seq, data_dir, offline=False, source="auctionzip"):
 
     if not offline:
         try:
-            panel_html = fetch(panel_url(listing)).decode("utf-8", "ignore")
+            panel_html = fetch(
+                panel_url(listing), max_bytes=_MAX_HTML_BYTES,
+            ).decode("utf-8", "ignore")
             panel_src = "LIVE"
         except WafChallenge as e:
             print(f"[!] {e}")
@@ -183,11 +218,12 @@ def resolve_photo(listing, seq, data_dir, offline=False, source="auctionzip"):
 
     if not offline:
         try:
-            frame = fetch(frame_url(listing, seq)).decode("utf-8", "ignore")
+            frame = fetch(
+                frame_url(listing, seq), max_bytes=_MAX_HTML_BYTES,
+            ).decode("utf-8", "ignore")
             m = re.search(r"""iframe[^>]*src=['"]([^'"]+)['"]""", frame)
             if m:
-                path = m.group(1)
-                img_url = "https:" + path if path.startswith("//") else path
+                img_url = urllib.parse.urljoin(frame_url(listing, seq), m.group(1))
             img = fetch(img_url, referer=frame_url(listing, seq))
             img_src = "LIVE"
         except WafChallenge as e:
@@ -303,9 +339,6 @@ def run(listing, seq, data_dir, out_dir, force_appraise=False,
         "groups": [{"lot_key": g.lot_key, "photo_ids": list(g.photo_ids)} for g in groups],
         "caveat": "same_lot_as_previous cannot be evaluated on an isolated photo",
     }
-    if not groups:
-        print("\n[STOP] Triage says this is not a lot. The corpus run drops it here.")
-        return _write(out_dir, seq, report, None, "not a lot")
 
     # ------------------------------- 3b. triage note (not a coverage gate)
     worth = bool(verdict.get("worth_appraising", True))
@@ -416,7 +449,7 @@ def _write(out_dir, seq, report, decision, identification):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     jf = out / f"dryrun_seq{int(seq):03d}.json"
-    jf.write_text(json.dumps(report, indent=2))
+    _atomic_write(jf, json.dumps(report, indent=2).encode("utf-8"))
     print(f"[✓] {jf}")
 
     if decision is not None and decision.allocated and decision.max_bid:
@@ -437,7 +470,7 @@ def _write(out_dir, seq, report, decision, identification):
                 f"Photo #{int(seq)} produced no bid.\nReason: {reason}\n\n"
                 f"The chain ran and declined to name a number.\n")
     ef = out / f"dryrun_seq{int(seq):03d}_email.txt"
-    ef.write_text(body)
+    _atomic_write(ef, body.encode("utf-8"))
     print(f"[✓] {ef}\n")
     print(body)
     print("=" * 78)

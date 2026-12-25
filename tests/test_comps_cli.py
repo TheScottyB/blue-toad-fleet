@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from src.comps import (UnknownConditionId, parse_active_response,
+from src.comps import (parse_active_response,
                        parse_sold_response)
 from src.comps import live
 from scripts import comps_cli

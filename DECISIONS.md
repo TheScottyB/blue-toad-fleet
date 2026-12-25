@@ -1,5 +1,7 @@
 # Decisions taken without asking
 
+> **Provenance note:** Historical logbook from the `2026-08-21` autonomous iteration run; references below to pre-`archive-2026-11-22` files (`docs/DEVPOST.md`, `tests/test_docs_match_the_sheet.py`, `build_beat3.py`) are preserved verbatim as historical context.
+
 Autonomous test-driven iteration run, 2026-08-21. The brief was: decide rather
 than ask, pick the option most consistent with the existing spec, and log the
 call here for review.

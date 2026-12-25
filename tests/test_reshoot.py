@@ -1,6 +1,6 @@
 from src.intake.manifest import LotGroup
 from src.intake.spatial import (
-    Seat, Zone, merge_reshoots, nearest_neighbor, reshoot_edges,
+    Zone, merge_reshoots, nearest_neighbor, reshoot_edges,
     SANITY_FLOOR, seats_from_groups,
 )
 from src.bidmath import BidMechanic, CompEstimate, Confidence, Lot

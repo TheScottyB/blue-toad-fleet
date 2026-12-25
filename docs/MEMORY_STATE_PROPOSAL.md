@@ -1,8 +1,20 @@
 # Proposal: Durable Memory and Reviewable Auction State
 
-**Status:** Proposed  
-**Scope:** Submission-focused hardening before the All Things Agentic deadline  
-**Decision requested:** Approve a narrow Firestore-backed memory layer and a real operator-feedback path; keep the purpose-built Google GenAI SDK loop and do not add ADK.
+**Status:** Partially Implemented (M1/M2 — Durable Memory, Revisions, Locking, Auth & Gate Console UI Implemented; Appraisal Input Fingerprinting & Auto Re-appraisal on Answer Remaining / Fail-Closed)<br>
+**Scope:** Originally proposed for submission hardening; reconciled below against current `main` behavior<br>
+**Decision requested:** Keep the purpose-built Google GenAI SDK loop and durable Firestore/file/in-memory `RuleStore` architecture without adding ADK.
+
+## Implementation reconciliation (current `main`)
+
+* **Implemented:**
+  * `RuleStore`, `InMemoryRuleStore`, `FileRuleStore`, and `FirestoreRuleStore` (`src/memory/store.py`, `src/memory/firestore.py`), including `rule_revision()`, `ruling_revision()`, `active_rulings()`, `put_ruling()`, `ruling_history()`, `desk_state()`, and `put_desk_state()`.
+  * Stable `make_question_id(cycle_id, question)` (`src/memory/ids.py`, `q_` + 16-hex SHA-256), `expected_revision` exposed in `GET /api/questions` and `CycleView.question_revisions` / `data-revision` (`src/gate/render.py`), and `POST /api/answer` serialized under `with _SERVER_LOCK:` returning `409 Conflict` on stale revision / `MemoryConflict`.
+  * `CORSMiddleware` configured via `_cors_origins()` (`allow_credentials=False`, `[]` under `K_SERVICE`, localhost `8080` locally, `BTF_CORS_ORIGINS` override), `_require_operator()` enforcing `OPERATOR_TOKEN` (`401`/`503`), and interactive Gate Console buttons (`Answer`, `Applies to all ...`, `Elect`, `Price`, `Same`/`Not same`).
+* **Divergences from the original proposal below:**
+  1. **Two authority tiers instead of four category-wide rules:** `POLICY` and `APPETITE` promote to cross-cycle `StandingRule` (`rules` / `rule_events`, `authority_type="standing_policy"`), whereas `LOT_GROUPING` and `SCOPE` promote to cycle/lot-scoped `LotRuling` (`lot_rulings` / `ruling_events`, `authority_type="lot_ruling"`), and `MARK` / `CONDITION` remain unpromoted (`status="recorded"`, `promoted=False`).
+  2. **Actual Firestore schema & no `CycleStore`:** Collections under `BTF_FIRESTORE_DATABASE` (default `"blue-toad"`) are `shops/{shop_id}/{rules, rule_events, lot_rulings, ruling_events, desk_state, desk_events}`. There is no `FirestoreCycleStore` or `cycles/{cycle_id}/questions` collection; cycles live in GCS/local object storage via `src/cycles/storage.py`.
+  3. **Fail-closed appraisal refresh on `/api/answer`:** `POST /api/answer` explicitly returns `"appraisal_source": "cached_sheet"` and `"pending_reappraisal": False` (`lot_grouping` rulings reallocate deterministically in-process; `policy`/`appetite` rules persist for queue auto-answering and future cycles without invoking live Vertex; explicit re-appraisal uses `POST /api/appraise`). The actual JSON response returns `status`, `promoted`, `authority_type`, `rule` (`rule_id`, `revision`, `kind`, `category`, `answer`, `learned_cycle`, `source_question_id`, `lot_ids`, `cluster_id`), `affected_lots`, `before`, `after`, `money_changed`, `standing_rules_count`, `lot_rulings_count`, `appraisal_source`, and `pending_reappraisal` (no `answer_id` or `trace_id`).
+  4. **Appraisal input fingerprinting:** `pricing_fingerprint(lot)` (`input_sha256`) is implemented for grounded pricing (`src/appraiser/grounded_batch.py`), whereas `AppraisalEngine.run_appraisal_batch` / `will_use_cache` still validates file presence, `required_ids`, and non-error rows without an `appraisal_fingerprint`.
 
 ## Executive summary
 
@@ -41,19 +53,19 @@ The proposed change produces a defensible yes to both while strengthening the ex
 * The two-cycle demonstration proves that the clarification queue settles instead of oscillating or collapsing dishonestly.
 * The costume-jewelry A/B run demonstrates that an operator rule can move `fit_score` from `0.2` to `0.85` and change the bid gate.
 
-### Gaps to close
+### Gaps to close (historical baseline; see Implementation reconciliation above)
 
-| Area | Current behavior | Risk |
+| Area | Original proposal baseline | Current status on `main` |
 |---|---|---|
-| Persistence | Rules live in module-level `STATE` | Restart or redeploy loses new memory |
-| Scale-out | Each Cloud Run process owns a separate list | Concurrent instances can disagree |
-| Provenance | Seed rules are hardcoded and answers overwrite by key | No durable account of who taught what or why |
-| Validation | `/api/answer` accepts raw kind/category/answer | A caller can teach a rule for a question the system never asked |
-| Generalization | The API creates a rule even when `learn()` rejects it | Object-specific marks or condition can become unsafe global memory |
-| Cache validity | Cache checks presence and lot coverage | Stale results can survive model, prompt, image, schema, or memory changes |
-| User interface | Answer/Skip controls are static HTML | The visible collaboration loop is not operable |
-| Decision propagation | Normal console requests reuse cached appraisals | A new answer does not visibly produce a new sheet decision end to end |
-| Isolation | One global state is shared by every caller | No operator, shop, or cycle boundary |
+| Persistence | Rules lived in module-level `STATE` | **Closed** (`FileRuleStore` + `FirestoreRuleStore`) |
+| Scale-out | Each Cloud Run process owned a separate list | **Closed** (Firestore transactional revisions + `_SERVER_LOCK`) |
+| Provenance | Seed rules hardcoded and answers overwrote by key | **Closed** (`rule_events` / `ruling_events` / `desk_events` + `actor`) |
+| Validation | `/api/answer` accepted raw kind/category/answer | **Closed** (`make_question_id` + active-cycle lookup + `expected_revision`) |
+| Generalization | API could create a rule when `learn()` rejected it | **Closed** (`StandingRule` vs `LotRuling` vs `status="recorded"`) |
+| Cache validity | Cache checked presence and lot coverage | **Partial** (`pricing_fingerprint` on grounded comps; `appraisal_fingerprint` remaining) |
+| User interface | Answer/Skip controls were static HTML | **Closed** (`src/gate/render.py` live buttons + `X-Operator-Token`) |
+| Decision propagation | Normal console requests reused cached appraisals | **Fail-closed** (`lot_grouping` reallocates deterministically; `POST /api/answer` reports `cached_sheet` / `pending_reappraisal: False`) |
+| Isolation | One global state shared by every caller | **Closed** (`shop_id` + `cycle_id` scoping + `_require_operator()` + `_cors_origins()`) |
 
 ## Proposed design
 
@@ -216,7 +228,9 @@ If re-appraisal fails, the answer and rule remain recorded, the prior sheet rema
 
 ## API response and audit evidence
 
-The answer endpoint should return enough evidence for the UI and tests:
+> **Current `main` implementation note:** `POST /api/answer` returns `status`, `promoted`, `authority_type`, `rule` (`rule_id`, `revision`, `kind`, `category`, `answer`, `learned_cycle`, `source_question_id`, `lot_ids`, `cluster_id`), `affected_lots`, `before`, `after`, `money_changed`, `standing_rules_count`, `lot_rulings_count`, `appraisal_source: "cached_sheet"`, and `pending_reappraisal: false` (no `answer_id`, `trace_id`, or live Vertex re-appraisal during `/api/answer`; see `Implementation reconciliation` above).
+
+The original proposal sketched the target evidence shape as:
 
 ```json
 {
@@ -294,10 +308,9 @@ The complete unit suite, pricing invariants, historical regression tests, live-v
 
 ### Phase 3 — Visible collaboration and cache correctness
 
-* Wire the Gate Console controls.
-* Add input fingerprints and targeted re-appraisal.
-* Show before/after decisions and pending/failure states.
-* Record a short, unedited proof of the complete interaction.
+* Wire the Gate Console controls (**Implemented** in `src/gate/render.py`).
+* Add input fingerprints and targeted re-appraisal (**Partial / Fail-Closed**: `pricing_fingerprint` implemented in `src/appraiser/grounded_batch.py`; `appraisal_fingerprint` & auto re-appraisal on `/api/answer` remain unbuilt, with `/api/answer` explicitly returning `appraisal_source: "cached_sheet"` and `pending_reappraisal: false`).
+* Show before/after decisions and pending/failure states (**Implemented** for deterministic `lot_grouping` reallocation and `before`/`after`/`money_changed` diff).
 
 **Exit condition:** the operator answers one real question and the deployed console visibly produces a durable rule and a changed downstream result.
 

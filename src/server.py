@@ -11,34 +11,36 @@ import json
 import math
 import os
 import sys
+import tempfile
 import threading
+from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import median
-from typing import Any, Optional
+from typing import Any
 from fastapi import FastAPI, HTTPException, Body, Header
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import (HTMLResponse, PlainTextResponse, JSONResponse,
+from fastapi.responses import (HTMLResponse, PlainTextResponse,
                                RedirectResponse, Response)
 
-from dataclasses import replace
 from src.intake.embed import load_reshoot_edges, sha256_file
-from src.intake.manifest import parse_drop, LotGroup, TriagedPhoto
+from src.intake.manifest import TriagedPhoto
 from src.intake.puzzle import as_lot_groups, puzzle_loop, walk_proposal_edges
-from src.intake.spatial import seats_from_groups
-from src.assemble import AppraisedPhoto, assemble_lots, NO_COMP, compile_absentee_email
+from src.intake.spatial import (
+    SpatiallyTaggedPhoto, Zone, apply_trajectory, load_observations,
+    seats_from_groups,
+)
+from src.assemble import assemble_lots, compile_absentee_email
 from src.bidmath import (
-    ABSENTEE_FEE, BID_INCREMENT, BidMechanic, CompEstimate, Confidence as BidConfidence,
-    CoverageGap, Decision, Lot, Priority, allocate, clerk_directive, elect,
-    mechanic_from_ruling, price_lot, remainder_opportunity, snap_to_increment,
-    summarize,
+    BID_INCREMENT, BidMechanic, CompEstimate,
+    CoverageGap, Decision, Priority, all_in_cost, allocate, clerk_directive,
+    price_lot, remainder_opportunity, snap_to_increment, summarize,
 )
 from src.appraisal import (
-    Question, QuestionKind, build_queue, learn, learn_rulings, StandingRule,
-    Appraisal, Confidence as AppConfidence
+    Confidence as AppConfidence, StandingRule, build_queue, learn, learn_rulings,
 )
 from src.memory import (
     DeskStateRecord, LotRulingRecord, MemoryConflict, StandingRuleRecord,
-    make_question_id, open_rule_store, seed_rules,
+    make_question_id, make_rule_id, make_ruling_id, open_rule_store, seed_rules,
 )
 from src.memory.store import InMemoryRuleStore
 from src.cycles import (
@@ -47,9 +49,7 @@ from src.cycles import (
 )
 from src.appraiser import AppraisalEngine
 from src.appraiser.containers import visible_contents
-from src.appraiser.grounded_batch import (
-    grounded_reference_comps, grounded_status_reason,
-)
+from src.appraiser.grounded_batch import grounded_reference_comps, grounded_status_reason
 from src.appraiser.pricing import MAX_SPREAD_RATIO, MIN_SOLD_COMPS
 from src.appraiser.routing import GEMMA_MODEL, rate_snapshot_usd_per_million
 from src.evidence.audit import AuditTrail
@@ -58,19 +58,34 @@ from src.gate import CycleView, render_console
 from src.gate.walkstrip import render_walk_strip
 from src.gate.pitch import build_pitch
 from src.gate.voice import write_pitch_voice
-from scripts.run_vertex_pipeline import (
-    REFERENCE_COMPS, OPERATOR_APPROVED, apply_operator_cap, apply_operator_fit,
-    operator_lot_rulings, trusted_lot_flags,
+from src.pipeline import (
+    AUG22_CONSOLE_QUESTIONS, OPERATOR_APPROVED,
+    apply_lot_rulings as _apply_lot_rulings, apply_operator_cap,
+    load_aug22_lots, operator_lot_rulings,
+    photo_from_raw,  # noqa: F401  (re-exported for callers/tests)
 )
+from src.pipeline.aug22 import trusted_lot_flags
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _cors_origins() -> list[str]:
+    raw = (os.environ.get("BTF_CORS_ORIGINS") or "").strip()
+    if raw:
+        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+    if os.environ.get("K_SERVICE"):
+        return []
+    return ["http://localhost:8080", "http://127.0.0.1:8080"]
+
 
 app = FastAPI(title="Blue Toad Fleet", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Operator-Token", "Authorization"],
 )
 
 SHOP_ID = os.environ.get("BTF_SHOP_ID", "richmond-general")
@@ -92,8 +107,9 @@ def current_rules() -> list[StandingRule]:
     return RULES.active_rules(SHOP_ID)
 
 
-def current_rulings():
-    return RULES.active_rulings(SHOP_ID, STATE["cycle_id"])
+def current_rulings(cycle_id: str | None = None):
+    resolved_cycle = STATE["cycle_id"] if cycle_id is None else cycle_id
+    return RULES.active_rulings(SHOP_ID, resolved_cycle)
 
 
 def apply_lot_rulings(lots, rulings=None, operator_approved=None):
@@ -103,82 +119,52 @@ def apply_lot_rulings(lots, rulings=None, operator_approved=None):
     retained by memory but do not pretend to be mechanic instructions; only a
     LOT_GROUPING ruling is parsed into unit exposure here.
     """
-    approvals = OPERATOR_APPROVED if operator_approved is None else operator_approved
-    grouping_answers: dict[str, set[str]] = {}
-    for ruling in current_rulings() if rulings is None else rulings:
-        if ruling.kind is not QuestionKind.LOT_GROUPING:
-            continue
-        for lot_id in ruling.lot_ids:
-            grouping_answers.setdefault(lot_id, set()).add(ruling.answer)
-
-    ruled = []
-    for lot in lots:
-        answers = grouping_answers.get(lot.lot_id, set())
-        if len(answers) > 1:
-            # Conflicting authorities must refuse rather than win by iteration
-            # order. mechanic_from_ruling intentionally returns UNKNOWN here.
-            answer = "conflicting grouping rulings"
-        elif answers:
-            answer = next(iter(answers))
-        else:
-            # Only a lot_grouping ruling (or a legacy kindless one, BT-002)
-            # carries bid mechanics; a scope answer records itself in the
-            # queue and must never be parsed into unit exposure.
-            entry = approvals.get(lot.lot_id, {})
-            answer = (
-                entry.get("ruling")
-                if entry.get("ruling_kind") in (None, "lot_grouping") else None
-            )
-        if answer:
-            mechanic, units, wanted = mechanic_from_ruling(answer)
-            lot = replace(
-                lot,
-                mechanic=mechanic,
-                unit_count=units,
-                units_wanted=None,
-            )
-            if wanted is not None and mechanic is not BidMechanic.UNKNOWN:
-                lot = elect(lot, wanted)
-        ruled.append(lot)
-    return ruled
+    resolved = current_rulings() if rulings is None else rulings
+    return _apply_lot_rulings(
+        lots, rulings=resolved, operator_approved=operator_approved,
+    )
 
 
 def reset_rule_store(seed=None):
     """Tests only. Replaces the process store with a fresh in-memory seed."""
     global RULES
-    RULES = InMemoryRuleStore(
-        seed=seed_rules() if seed is None else seed, shop_id=SHOP_ID,
-    )
+    with _SERVER_LOCK:
+        RULES = InMemoryRuleStore(
+            seed=seed_rules() if seed is None else seed, shop_id=SHOP_ID,
+        )
+        _PUBLISHED_CYCLE_CACHE.clear()
 
 
 _SERVER_LOCK = threading.RLock()
 _FALLBACK_DESKS: dict[tuple[str, str], DeskStateRecord] = {}
+_PUBLISHED_CYCLE_CACHE: dict[str, Any] = {}
 
 
-def _read_desk() -> DeskStateRecord:
-    cycle_id = STATE["cycle_id"]
+def _read_desk(cycle_id: str | None = None) -> DeskStateRecord:
+    resolved_cycle = STATE["cycle_id"] if cycle_id is None else cycle_id
     with _SERVER_LOCK:
         if hasattr(RULES, "desk_state"):
-            return RULES.desk_state(SHOP_ID, cycle_id)
+            return RULES.desk_state(SHOP_ID, resolved_cycle)
         return _FALLBACK_DESKS.get(
-            (SHOP_ID, cycle_id),
-            DeskStateRecord(shop_id=SHOP_ID, cycle_id=cycle_id),
+            (SHOP_ID, resolved_cycle),
+            DeskStateRecord(shop_id=SHOP_ID, cycle_id=resolved_cycle),
         )
 
 
 def _write_desk(
     *,
+    cycle_id: str | None = None,
     declined: set[str] | frozenset[str] | None = None,
     human_caps: dict[str, float] | None = None,
     walk_approved: set[frozenset[str]] | frozenset[frozenset[str]] | None = None,
     walk_rejected: set[frozenset[str]] | frozenset[frozenset[str]] | None = None,
 ) -> DeskStateRecord:
-    cycle_id = STATE["cycle_id"]
+    resolved_cycle = STATE["cycle_id"] if cycle_id is None else cycle_id
     with _SERVER_LOCK:
-        current = _read_desk()
+        current = _read_desk(resolved_cycle)
         updated = DeskStateRecord(
             shop_id=SHOP_ID,
-            cycle_id=cycle_id,
+            cycle_id=resolved_cycle,
             declined=current.declined if declined is None else frozenset(declined),
             human_caps=current.human_caps if human_caps is None else dict(human_caps),
             walk_approved=(
@@ -191,7 +177,7 @@ def _write_desk(
         )
         if hasattr(RULES, "put_desk_state"):
             return RULES.put_desk_state(updated)
-        _FALLBACK_DESKS[(SHOP_ID, cycle_id)] = updated
+        _FALLBACK_DESKS[(SHOP_ID, resolved_cycle)] = updated
         return updated
 
 
@@ -255,19 +241,75 @@ def reset_audit() -> None:
     TELEMETRY.reset()
 
 
-def _normalize_usage_summary(summary: dict) -> dict:
+def _resolve_repo_path(rel: str | Path) -> Path:
+    rel_path = Path(rel)
+    for base in (Path("."), REPO_ROOT, Path("/app")):
+        candidate = base / rel_path
+        if candidate.exists():
+            return candidate
+    return rel_path
+
+
+def _resolve_local_photo(
+    raw_local: str | None, *, manifest_dir: Path | None = None,
+) -> Path | None:
+    cleaned = str(raw_local or "").strip()
+    if not cleaned:
+        return None
+    rel = Path(cleaned)
+    if not rel.is_absolute() and ".." in rel.parts:
+        return None
+    candidates: list[Path] = []
+    if rel.is_absolute():
+        candidates.append(rel)
+    else:
+        candidates.append(rel)
+        if manifest_dir is not None:
+            candidates.append(manifest_dir / rel)
+        candidates.extend((REPO_ROOT / rel, Path("/app") / rel))
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _normalize_usage_summary(summary: dict, calls: list | None = None) -> dict:
     out = dict(summary)
     if int(out.get("request_count") or 0) == 0:
         out["cost_status"] = "no_calls"
         out["measured_cost_usd"] = None
+        return out
+    if out.get("cost_status") == "unavailable" and isinstance(calls, list):
+        costs = [
+            float(row["measured_cost_usd"])
+            for row in calls
+            if isinstance(row, dict) and row.get("measured_cost_usd") is not None
+        ]
+        if costs and len(costs) < len(calls):
+            out["cost_status"] = "partial"
+            out["measured_cost_usd"] = round(sum(costs), 8)
     return out
 
 
 def _cycle_usage_summary() -> dict:
-    path = Path("data/aug22_gallery_4160518/usage_telemetry.json")
-    if not path.exists():
-        path = Path("/app/data/aug22_gallery_4160518/usage_telemetry.json")
-    if not path.exists():
+    bundle = _load_published_cycle_bundle()
+    if bundle is not None:
+        telemetry = bundle.get("usage_telemetry")
+        if isinstance(telemetry, dict) and isinstance(telemetry.get("summary"), dict):
+            return _normalize_usage_summary(
+                telemetry["summary"], calls=telemetry.get("calls"),
+            )
+        state = bundle.get("pipeline_state")
+        if isinstance(state, dict):
+            measured = (state.get("performance_and_cost") or {}).get("measured")
+            if isinstance(measured, dict):
+                return _normalize_usage_summary(measured)
+        return {"cost_status": "no_calls", "request_count": 0, "measured_cost_usd": None}
+
+    path = _resolve_repo_path("data/aug22_gallery_4160518/usage_telemetry.json")
+    if not path.is_file():
+        path = _resolve_repo_path("data/usage_telemetry.json")
+    if not path.is_file():
         return {"cost_status": "no_calls", "request_count": 0, "measured_cost_usd": None}
     try:
         payload = json.loads(path.read_text())
@@ -276,7 +318,7 @@ def _cycle_usage_summary() -> dict:
     summary = payload.get("summary") if isinstance(payload, dict) else None
     if not isinstance(summary, dict):
         return {"cost_status": "unavailable", "request_count": None, "measured_cost_usd": None}
-    return _normalize_usage_summary(summary)
+    return _normalize_usage_summary(summary, calls=payload.get("calls"))
 
 
 def _audit_payload() -> dict:
@@ -308,32 +350,37 @@ def _audit_payload() -> dict:
     }
 
 
-def photo_from_raw(raw_app: dict | None = None, **base) -> AppraisedPhoto:
-    """Map a cached appraisal dict onto AppraisedPhoto, including container fields."""
-    raw = raw_app or {}
-    if "is_container" not in base:
-        base["is_container"] = bool(raw.get("is_container", False))
-    if "contents" not in base:
-        base["contents"] = tuple(raw.get("contents") or ())
-    elif not isinstance(base["contents"], tuple):
-        base["contents"] = tuple(base["contents"] or ())
-    return AppraisedPhoto(**base)
-
-
 def cached_photo_bytes(lot_id: str) -> bytes | None:
     """The lot's cached gallery photo, or None if the drop has no image for it."""
-    manifest_path = Path("data/aug22_gallery_4160518/manifest.json")
-    if not manifest_path.exists():
-        manifest_path = Path("/app/data/aug22_gallery_4160518/manifest.json")
-    if not manifest_path.exists():
+    bundle = _load_published_cycle_bundle()
+    if bundle is not None:
+        for photo in bundle["manifest"].get("photos") or []:
+            if f"BT-{photo['sequence']:03d}" != lot_id:
+                continue
+            local = _resolve_local_photo(photo.get("local_path"))
+            if local is not None:
+                return local.read_bytes()
+            source_obj = str(photo.get("source_object") or "")
+            if source_obj and CYCLES is not None:
+                try:
+                    return CYCLES.objects.get_bytes(source_obj)
+                except CycleNotFound:
+                    return None
+            return None
+        return None
+
+    manifest_path = _resolve_repo_path("data/aug22_gallery_4160518/manifest.json")
+    if not manifest_path.is_file():
         return None
 
     manifest = json.loads(manifest_path.read_text())
     for photo in manifest["photos"]:
         if f"BT-{photo['sequence']:03d}" != lot_id:
             continue
-        path = Path(photo.get("local_path") or "")
-        return path.read_bytes() if path.is_file() else None
+        path = _resolve_local_photo(
+            photo.get("local_path"), manifest_dir=manifest_path.parent,
+        )
+        return path.read_bytes() if path is not None else None
     return None
 
 
@@ -365,6 +412,28 @@ def stamp_coverage_gap(decision: Decision, grounded: dict) -> Decision:
     return replace(decision, coverage_gap=coverage_gap_for(decision.lot_id, grounded))
 
 
+@dataclass(frozen=True)
+class _ActiveCycleContext:
+    cycle_id: str
+    listing_id: str
+    auction_title: str
+    auction_date: str
+    deadline: str
+    venue: str
+    email_to: str
+    budget_cap: float
+    auto_send_threshold: float
+    photos: list[dict]
+    seats: list
+    lots: list
+    decisions: list[Decision]
+    summary: Any
+    queue: Any
+    captions_map: dict[str, str]
+    manifest_by_seq: dict[int, dict]
+    is_published_cycle: bool = False
+
+
 def get_aug22_state(*, sheet: str = "full"):
     """Build the historical August fixture view.
 
@@ -375,223 +444,25 @@ def get_aug22_state(*, sheet: str = "full"):
     """
     if sheet not in {"full", "sent"}:
         raise ValueError(f"unknown August fixture sheet: {sheet}")
-    manifest_path = Path("data/aug22_gallery_4160518/manifest.json")
-    if not manifest_path.exists():
-        manifest_path = Path("/app/data/aug22_gallery_4160518/manifest.json")
+    if sheet == "sent":
+        return _build_aug22_state_unlocked(sheet="sent")
+    with _SERVER_LOCK:
+        return _build_aug22_state_unlocked(sheet=sheet)
 
-    triage_cache_path = Path("data/aug22_gallery_4160518/triage_results.json")
-    if not triage_cache_path.exists():
-        triage_cache_path = Path("/app/data/aug22_gallery_4160518/triage_results.json")
 
-    appraisal_cache_path = Path("data/aug22_gallery_4160518/appraisal_results.json")
-    if not appraisal_cache_path.exists():
-        appraisal_cache_path = Path("/app/data/aug22_gallery_4160518/appraisal_results.json")
-
-    grounded_cache_path = Path("data/aug22_gallery_4160518/grounded_prices.json")
-    if not grounded_cache_path.exists():
-        grounded_cache_path = Path("/app/data/aug22_gallery_4160518/grounded_prices.json")
-    grounded_rows = []
-    if grounded_cache_path.exists():
-        try:
-            grounded_rows = json.loads(grounded_cache_path.read_text())
-        except Exception as e:
-            print(f"[!] Warning: Could not parse grounded pricing cache: {e}")
-    grounded_by_lot = {row.get("lot_id"): row for row in grounded_rows}
-    cycle_comps = dict(REFERENCE_COMPS)
-    if sheet == "full":
-        cycle_comps = {
-            **grounded_reference_comps(grounded_rows),
-            **cycle_comps,
-        }
-
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text())
-        photos = manifest["photos"]
-    else:
-        photos = []
-
-    # 1. Load Vertex AI Appraisals (from cache or live engine)
-    appraisals_by_lot = {}
-    emitted_questions = []
-    if appraisal_cache_path.exists():
-        try:
-            cached_data = json.loads(appraisal_cache_path.read_text())
-            for raw in cached_data:
-                lot_id = raw.get("lot_id")
-                cat_hint = cycle_comps.get(lot_id, {}).get("cat")
-                app_obj, qs = engine.parse_appraisal_to_domain(raw, category_override=cat_hint)
-                appraisals_by_lot[app_obj.lot_id] = (app_obj, raw)
-                emitted_questions.extend(qs)
-        except Exception as e:
-            print(f"[!] Warning: Could not parse appraisal cache: {e}")
-
-    # Optional Triage Cache
-    triage_by_photo = {}
-    if triage_cache_path.exists():
-        try:
-            cached_triage = json.loads(triage_cache_path.read_text())
-            for item in cached_triage:
-                triage_by_photo[item.get("photo_id")] = item
-        except Exception as e:
-            print(f"[!] Warning: Could not parse triage cache: {e}")
-
-    # 2. Build AppraisedPhoto instances for each photo (Triage Fanout & Per-Photo Appraisals)
-    appraised_photos = []
-    for i, p in enumerate(photos):
-        seq_num = p.get("sequence", i + 1)
-        lot_tag = f"BT-{seq_num:03d}"
-        pid = p.get("photo_id", f"fp_{seq_num:03d}")
-        cap = p.get("caption", "")
-        has_cap = bool(cap.strip())
-
-        # How far Stage 1 is believed about lot boundaries — one implementation,
-        # shared with the pipeline. The console had its own copy and merged a
-        # captioned $25 lot away that the pipeline kept.
-        is_lot, same_lot = trusted_lot_flags(
-            triage_by_photo.get(pid),
-            caption=cap,
-            previous_captioned=bool(i > 0 and photos[i - 1]["has_caption"]),
-            index=i,
-        )
-
-        # Determine appraisal attributes
-        app_pair = appraisals_by_lot.get(lot_tag)
-        raw_app = app_pair[1] if app_pair else {}
-        if lot_tag in cycle_comps:
-            comp_info = cycle_comps[lot_tag]
-            ident = raw_app.get("identification", comp_info["desc"])
-            cat = comp_info["cat"]
-            # Appraiser readings only here. Owner fit is applied after merge
-            # on the surviving lot_id — stamping BT-181's decline onto the
-            # close-up would let a high-confidence 181 SKIP BT-002.
-            fit = float(raw_app.get("fit_score", 0.50))
-            penalty = float(raw_app.get("condition_penalty", 0.0))
-            conf_str = str(raw_app.get("confidence", "low")).lower()
-            conf = (AppConfidence(conf_str)
-                    if conf_str in AppConfidence._value2member_map_ else AppConfidence.LOW)
-        elif app_pair:
-            app_obj, _ = app_pair
-            ident = raw_app.get("identification", cap)
-            cat = raw_app.get("category", "general estate")
-            fit = float(raw_app.get("fit_score", 0.50))
-            penalty = float(raw_app.get("condition_penalty", 0.0))
-            conf_str = raw_app.get("confidence", "low").lower()
-            conf = AppConfidence(conf_str) if conf_str in AppConfidence._value2member_map_ else AppConfidence.LOW
-        else:
-            ident = cap
-            cat = "general estate"
-            fit = 0.20
-            penalty = 0.0
-            conf = AppConfidence.NONE
-
-        appraised_photos.append(photo_from_raw(
-            app_pair[1] if app_pair else None,
-            photo_id=lot_tag,
-            caption=cap,
-            is_lot=is_lot,
-            same_lot_as_previous=same_lot,
-            identification=ident,
-            category=cat,
-            condition_penalty=penalty,
-            fit_score=fit,
-            confidence=conf,
-            contents=visible_contents(raw_app.get("container_decomposition")),
-        ))
-
-    # 3. Comps Mapping & Seam Assembly (assemble_lots)
-    comps = {}
-    for k, v in cycle_comps.items():
-        comp_est = CompEstimate(
-            low=v["low"],
-            high=v["high"],
-            source_count=v["sources"],
-            confidence=v["conf"],
-        )
-        comps[k] = comp_est
-        comps[f"seq:{k}"] = comp_est
-
-    embed_cache_path = Path("data/aug22_gallery_4160518/embeddings.json")
-    if not embed_cache_path.exists():
-        embed_cache_path = Path("/app/data/aug22_gallery_4160518/embeddings.json")
-
-    # One grouping space: AppraisedPhoto.photo_id, sequences, and edges are BT-00N.
-    # load_vectors accepts seq keys and gallery photo_ids into that space.
-    photo_by_seq = {p["sequence"]: f"BT-{p['sequence']:03d}" for p in photos}
-    gallery_ids = {str(p["photo_id"]): f"BT-{p['sequence']:03d}" for p in photos}
-    sequences = {f"BT-{p['sequence']:03d}": p["sequence"] for p in photos}
-    try:
-        source_manifest = embed_cache_path.with_name("manifest.json")
-        edges = load_reshoot_edges(
-            embed_cache_path, photo_by_seq, sequences, gallery_ids=gallery_ids,
-            expected_manifest_sha256=(
-                sha256_file(source_manifest) if source_manifest.is_file() else "missing"
-            ),
-        )
-    except Exception as e:
-        print(f"[!] Warning: Could not parse embedding cache: {e}")
-        edges = set()
+def _build_aug22_state_unlocked(*, sheet: str = "full"):
     desk = _read_desk() if sheet != "sent" else DeskStateRecord(
         shop_id=SHOP_ID, cycle_id=STATE["cycle_id"],
     )
-    if sheet != "sent":
-        edges = (set(edges) | desk.walk_approved) - desk.walk_rejected
-
-    triaged_photos = [
-        TriagedPhoto(
-            photo_id=p.photo_id,
-            caption=p.caption,
-            is_lot=p.is_lot,
-            same_lot_as_previous=p.same_lot_as_previous,
-            sequence=sequences.get(p.photo_id, 0),
+    photos, seats, lots, captions_map, grounded_by_lot, emitted_questions = (
+        load_aug22_lots(
+            sheet=sheet,
+            walk_approved=desk.walk_approved,
+            walk_rejected=desk.walk_rejected,
+            rulings=() if sheet == "sent" else current_rulings(),
+            apply_lot_rulings_fn=apply_lot_rulings,
+            load_reshoot_edges_fn=load_reshoot_edges,
         )
-        for p in appraised_photos
-    ]
-    by_id = {p.photo_id: p for p in appraised_photos}
-
-    def identify(pids):
-        # Cached appraisals / captions only — GET / never calls Vertex.
-        return {
-            pid: (
-                (by_id[pid].identification or by_id[pid].caption, by_id[pid].category)
-                if pid in by_id else ("", "unsorted")
-            )
-            for pid in pids
-        }
-
-    walk_edges = walk_proposal_edges(triaged_photos)
-    if sheet != "sent":
-        walk_edges -= desk.walk_rejected
-    proposal = walk_edges | {
-        frozenset(e) if not isinstance(e, frozenset) else e for e in edges
-    }
-    clusters = puzzle_loop(
-        triaged_photos,
-        proposal_edges=proposal,
-        identify=identify,
-    )
-    groups = as_lot_groups(clusters)
-    assembled_raw = assemble_lots(appraised_photos, comps=comps, groups=groups)
-    lots = [apply_operator_fit(l) for l in assembled_raw]
-    seats = seats_from_groups(
-        [LotGroup(lot_key=g.lot_key.removeprefix("seq:"), photo_ids=g.photo_ids)
-         for g in groups],
-        sequences,
-    )
-
-    captions_map = {l.lot_id: l.caption for l in lots}
-
-    # 3b. The auctioneer's ruling on how a lot is SOLD, applied before pricing.
-    # The appraiser asks "one lot or all of them?"; a human or the house answers
-    # in words; this is where the answer becomes money. Without it the console
-    # renders BT-002 at one tray while the absentee email that went out commits
-    # three. A lot with no ruling on file was never asked about and is a plain
-    # single lot — only a ruling that exists and cannot be read is UNKNOWN.
-    lots = (
-        apply_lot_rulings(
-            lots, rulings=(), operator_approved=OPERATOR_APPROVED,
-        )
-        if sheet == "sent"
-        else apply_lot_rulings(lots)
     )
 
     # 4. BidMath Pricing & Allocation
@@ -644,44 +515,7 @@ def get_aug22_state(*, sheet: str = "full"):
     summary = summarize(allocated_decisions)
 
     # 5. Questions Queue (Domain Policies + Model-Emitted)
-    domain_questions = [
-        Question(
-            kind=QuestionKind.POLICY,
-            category="sports memorabilia",
-            prompt="Uncertified Autographs (Jordan Hat BT-006, DiMaggio Hat BT-010): No visible PSA/JSA certificate in photos. Bid speculative raw floor or skip?",
-            lot_ids=("BT-006", "BT-010"),
-            value_at_stake=800.0,
-            confidence_gap=0.5,
-            wants_photo=False,
-        ),
-        Question(
-            kind=QuestionKind.APPETITE,
-            category="dinnerware / pottery",
-            prompt="Under-Table Box Runs (Poppy Trail BT-073): Blue Toad convention check — assume all 10 under-table boxes sell together as ONE bulk estate lot, or skip?",
-            lot_ids=("BT-073", "BT-075", "BT-078", "BT-080"),
-            value_at_stake=200.0,
-            confidence_gap=0.3,
-            wants_photo=False,
-        ),
-        Question(
-            kind=QuestionKind.APPETITE,
-            category="vintage tools",
-            prompt="Vintage Tool Sourcing (Toolbox BT-083, Wrenches BT-086): Store inventory status?",
-            lot_ids=("BT-083", "BT-086"),
-            value_at_stake=150.0,
-            confidence_gap=0.3,
-            wants_photo=False,
-        ),
-        Question(
-            kind=QuestionKind.APPETITE,
-            category="advertising / bottles",
-            prompt="Century Progress bottle (BT-235) and similar advertising glass: keep buying for the storefront?",
-            lot_ids=("BT-235",),
-            value_at_stake=48.0,
-            confidence_gap=0.3,
-            wants_photo=False,
-        ),
-    ]
+    domain_questions = list(AUG22_CONSOLE_QUESTIONS)
     all_questions = domain_questions + emitted_questions
     queue_res = build_queue(
         all_questions,
@@ -692,6 +526,457 @@ def get_aug22_state(*, sheet: str = "full"):
     )
 
     return photos, seats, lots, allocated_decisions, summary, queue_res, captions_map
+
+
+def _load_published_cycle_bundle() -> dict | None:
+    if CYCLES is None:
+        return None
+    with _SERVER_LOCK:
+        try:
+            active = CYCLES.get_json(CYCLES.active_name(SHOP_ID))
+        except _CYCLE_METADATA_ERRORS:
+            return None
+        if not isinstance(active, dict) or not isinstance(active.get("cycle_id"), str):
+            return None
+        cycle_id = active["cycle_id"].strip()
+        if not cycle_id:
+            return None
+        manifest_sha = str(active.get("artifact_manifest_sha256") or "")
+        cache_key = (SHOP_ID, cycle_id, manifest_sha, id(CYCLES))
+        if _PUBLISHED_CYCLE_CACHE.get("key") == cache_key:
+            return _PUBLISHED_CYCLE_CACHE["bundle"]
+
+        try:
+            manifest_name = active.get("artifact_manifest")
+            if not isinstance(manifest_name, str) or not manifest_name.strip():
+                raise ValueError("artifact_manifest must be a non-empty string")
+            artifact_manifest = CYCLES.get_json(manifest_name)
+            if not isinstance(artifact_manifest, dict):
+                raise ValueError("artifact_manifest must be a JSON object")
+            artifacts = artifact_manifest.get("artifacts") or {}
+            if not isinstance(artifacts, dict):
+                raise ValueError("artifact_manifest artifacts must be a JSON object")
+            request = CYCLES.read_request(SHOP_ID, cycle_id)
+
+            def _read_artifact(filename: str, default=None):
+                entry = artifacts.get(filename)
+                if not isinstance(entry, dict) or not entry.get("object"):
+                    return default
+                return json.loads(CYCLES.objects.get_bytes(str(entry["object"])))
+
+            manifest = _read_artifact("manifest.json", default={})
+            if not isinstance(manifest, dict):
+                raise ValueError("manifest.json must be a JSON object")
+            triage_rows = _read_artifact("triage_results.json", default=[])
+            appraisal_rows = _read_artifact("appraisal_results.json", default=[])
+            grounded_rows = _read_artifact("grounded_prices.json", default=[])
+            decomposition_rows = _read_artifact("decomposition_results.json", default=[])
+            for label, rows_obj in (
+                ("triage_results.json", triage_rows),
+                ("appraisal_results.json", appraisal_rows),
+                ("grounded_prices.json", grounded_rows),
+                ("decomposition_results.json", decomposition_rows),
+            ):
+                if not isinstance(rows_obj, list):
+                    raise ValueError(f"{label} must be a JSON array")
+            usage_telemetry = _read_artifact("usage_telemetry.json", default=None)
+            pipeline_state = _read_artifact("pipeline_state.json", default=None)
+
+            raw_photos = manifest.get("photos")
+            if raw_photos is None:
+                photos = []
+            elif isinstance(raw_photos, list):
+                photos = list(raw_photos)
+            else:
+                raise ValueError("manifest.json photos must be a list")
+            photo_by_seq = {int(p["sequence"]): f"BT-{int(p['sequence']):03d}" for p in photos}
+            gallery_ids = {str(p["photo_id"]): f"BT-{int(p['sequence']):03d}" for p in photos}
+            sequences = {f"BT-{int(p['sequence']):03d}": int(p['sequence']) for p in photos}
+
+            base_edges: set = set()
+            spatial_observations = None
+            input_prefix = f"{request.prefix}/input"
+            has_edges = (
+                CYCLES.objects.exists(f"{input_prefix}/reshoot_edges.json")
+                and CYCLES.objects.exists(f"{input_prefix}/embeddings.json")
+            )
+            has_spatial = (
+                CYCLES.objects.exists(f"{input_prefix}/spatial_observations.json")
+                and CYCLES.objects.exists(f"{input_prefix}/manifest.json")
+            )
+            if has_edges or has_spatial:
+                with tempfile.TemporaryDirectory(prefix="btf-cycle-input-") as tmp:
+                    tmp_dir = Path(tmp)
+                    manifest_sha256 = str(artifact_manifest.get("source_manifest_sha256") or "")
+                    if CYCLES.objects.exists(f"{input_prefix}/manifest.json"):
+                        raw_in_manifest = CYCLES.objects.get_bytes(f"{input_prefix}/manifest.json")
+                        (tmp_dir / "manifest.json").write_bytes(raw_in_manifest)
+                        manifest_sha256 = sha256_file(tmp_dir / "manifest.json")
+                    if has_edges:
+                        (tmp_dir / "embeddings.json").write_bytes(
+                            CYCLES.objects.get_bytes(f"{input_prefix}/embeddings.json")
+                        )
+                        (tmp_dir / "reshoot_edges.json").write_bytes(
+                            CYCLES.objects.get_bytes(f"{input_prefix}/reshoot_edges.json")
+                        )
+                        base_edges = load_reshoot_edges(
+                            tmp_dir / "embeddings.json",
+                            photo_by_seq,
+                            sequences,
+                            gallery_ids=gallery_ids,
+                            expected_manifest_sha256=manifest_sha256 or "missing",
+                        )
+                    if has_spatial:
+                        (tmp_dir / "spatial_observations.json").write_bytes(
+                            CYCLES.objects.get_bytes(f"{input_prefix}/spatial_observations.json")
+                        )
+                        spatial_observations = load_observations(
+                            tmp_dir / "spatial_observations.json",
+                            expected_photo_ids={str(p["photo_id"]) for p in photos},
+                            expected_manifest_sha256=manifest_sha256,
+                        )
+            bundle = {
+                "request": request,
+                "artifact_manifest": artifact_manifest,
+                "manifest": manifest or {"photos": []},
+                "triage_rows": triage_rows,
+                "appraisal_rows": appraisal_rows,
+                "grounded_rows": grounded_rows,
+                "decomposition_rows": decomposition_rows,
+                "usage_telemetry": usage_telemetry,
+                "pipeline_state": pipeline_state,
+                "base_edges": frozenset(base_edges),
+                "spatial_observations": spatial_observations,
+            }
+            _assemble_published_cycle_state(bundle)
+        except _CYCLE_METADATA_ERRORS as exc:
+            print(
+                f"[!] Published cycle {cycle_id} unreadable ({type(exc).__name__}: {exc}); "
+                "falling back to Aug-22 state",
+                file=sys.stderr,
+            )
+            return None
+
+        _PUBLISHED_CYCLE_CACHE["key"] = cache_key
+        _PUBLISHED_CYCLE_CACHE["bundle"] = bundle
+        return bundle
+
+
+def _assemble_published_cycle_state(bundle: dict) -> _ActiveCycleContext:
+    request = bundle["request"]
+    cycle_id = request.cycle_id
+    desk = _read_desk(cycle_id)
+    rulings = current_rulings(cycle_id)
+    photos = list(bundle["manifest"].get("photos") or [])
+
+    grounded_rows = bundle["grounded_rows"]
+    grounded_by_lot = {
+        row.get("lot_id"): row for row in grounded_rows if isinstance(row, dict)
+    }
+    cycle_comps = grounded_reference_comps(grounded_rows)
+
+    decomp_by_lot = {
+        row.get("lot_id"): row
+        for row in bundle["decomposition_rows"]
+        if isinstance(row, dict) and row.get("lot_id")
+    }
+    appraisals_by_lot = {}
+    emitted_questions = []
+    for raw in bundle["appraisal_rows"]:
+        if not isinstance(raw, dict):
+            continue
+        lot_id = raw.get("lot_id")
+        enriched_raw = dict(raw)
+        if (
+            lot_id in decomp_by_lot
+            and "container_decomposition" not in enriched_raw
+            and decomp_by_lot[lot_id].get("is_container_lot")
+        ):
+            enriched_raw["container_decomposition"] = decomp_by_lot[lot_id]
+        cat_hint = cycle_comps.get(lot_id, {}).get("cat")
+        app_obj, qs = AppraisalEngine.parse_appraisal_to_domain(
+            enriched_raw, category_override=cat_hint,
+        )
+        appraisals_by_lot[app_obj.lot_id] = (app_obj, enriched_raw)
+        emitted_questions.extend(qs)
+
+    triage_by_photo = {
+        row.get("photo_id"): row
+        for row in bundle["triage_rows"]
+        if isinstance(row, dict)
+    }
+
+    appraised_photos = []
+    photo_tags: list[tuple[str, str]] = []
+    for i, p in enumerate(photos):
+        seq_num = int(p.get("sequence", i + 1))
+        lot_tag = f"BT-{seq_num:03d}"
+        pid = str(p.get("photo_id", f"fp_{seq_num:03d}"))
+        cap = str(p.get("caption") or "")
+        prev_has_cap = bool(
+            i > 0
+            and photos[i - 1].get(
+                "has_caption", bool(str(photos[i - 1].get("caption") or "").strip())
+            )
+        )
+        is_lot, same_lot = trusted_lot_flags(
+            triage_by_photo.get(pid),
+            caption=cap,
+            previous_captioned=prev_has_cap,
+            index=i,
+        )
+        app_pair = appraisals_by_lot.get(lot_tag)
+        raw_app = app_pair[1] if app_pair else {}
+        if lot_tag in cycle_comps or app_pair:
+            raw_fit = raw_app.get("fit_score")
+            if isinstance(raw_fit, bool):
+                raise ValueError("fit_score must be a finite number")
+            fit = 0.50 if raw_fit is None else float(raw_fit)
+            if not math.isfinite(fit):
+                raise ValueError("fit_score must be finite")
+            raw_penalty = raw_app.get("condition_penalty")
+            if isinstance(raw_penalty, bool):
+                raise ValueError("condition_penalty must be a finite number")
+            penalty = 0.0 if raw_penalty is None else float(raw_penalty)
+            if not math.isfinite(penalty):
+                raise ValueError("condition_penalty must be finite")
+            conf_str = str(raw_app.get("confidence") or "low").lower()
+            conf = (
+                AppConfidence(conf_str)
+                if conf_str in AppConfidence._value2member_map_ else AppConfidence.LOW
+            )
+            if lot_tag in cycle_comps:
+                comp_info = cycle_comps[lot_tag]
+                ident = raw_app.get("identification") or comp_info["desc"]
+                cat = comp_info["cat"]
+            else:
+                ident = raw_app.get("identification") or cap
+                cat = raw_app.get("category") or "general estate"
+        else:
+            ident = cap
+            cat = "general estate"
+            fit = 0.20
+            penalty = 0.0
+            conf = AppConfidence.NONE
+
+        appraised_photos.append(photo_from_raw(
+            app_pair[1] if app_pair else None,
+            photo_id=lot_tag,
+            caption=cap,
+            is_lot=is_lot,
+            same_lot_as_previous=same_lot,
+            identification=ident,
+            category=cat,
+            condition_penalty=penalty,
+            fit_score=fit,
+            confidence=conf,
+            contents=visible_contents(raw_app.get("container_decomposition")),
+        ))
+        photo_tags.append((pid, lot_tag))
+
+    comps = {}
+    for k, v in cycle_comps.items():
+        comp_est = CompEstimate(
+            low=v["low"],
+            high=v["high"],
+            source_count=v["sources"],
+            confidence=v["conf"],
+        )
+        comps[k] = comp_est
+        comps[f"seq:{k}"] = comp_est
+
+    sequences = {f"BT-{int(p['sequence']):03d}": int(p["sequence"]) for p in photos}
+    zone_by_tag: dict[str, Zone] = {}
+    if bundle.get("spatial_observations"):
+        obs_by_pid = {obs.photo_id: obs for obs in bundle["spatial_observations"]}
+        tagged = []
+        for ap, (pid, _lot_tag) in zip(appraised_photos, photo_tags):
+            obs = obs_by_pid[pid]
+            zone_by_tag[ap.photo_id] = obs.zone
+            tagged.append(SpatiallyTaggedPhoto(
+                photo_id=ap.photo_id,
+                caption=ap.caption,
+                summary=obs.summary,
+                is_lot=ap.is_lot,
+                same_lot_as_previous=ap.same_lot_as_previous,
+                surface=obs.surface,
+                zone=obs.zone,
+                margin_neighbors=obs.margin_neighbors,
+            ))
+        triaged_photos = [
+            replace(tp, sequence=sequences.get(tp.photo_id, 0))
+            for tp in apply_trajectory(tagged)
+        ]
+    else:
+        triaged_photos = [
+            TriagedPhoto(
+                photo_id=p.photo_id,
+                caption=p.caption,
+                is_lot=p.is_lot,
+                same_lot_as_previous=p.same_lot_as_previous,
+                sequence=sequences.get(p.photo_id, 0),
+            )
+            for p in appraised_photos
+        ]
+
+    edges = (set(bundle["base_edges"]) | set(desk.walk_approved)) - set(desk.walk_rejected)
+    by_id = {p.photo_id: p for p in appraised_photos}
+
+    def identify(pids):
+        return {
+            pid: (
+                (by_id[pid].identification or by_id[pid].caption, by_id[pid].category)
+                if pid in by_id else ("", "unsorted")
+            )
+            for pid in pids
+        }
+
+    walk_edges = walk_proposal_edges(triaged_photos) - set(desk.walk_rejected)
+    proposal = walk_edges | {
+        frozenset(e) if not isinstance(e, frozenset) else e for e in edges
+    }
+    clusters = puzzle_loop(
+        triaged_photos,
+        proposal_edges=proposal,
+        identify=identify,
+    )
+    groups = as_lot_groups(clusters)
+    lot_groups_clean = [
+        replace(g, lot_key=g.primary_photo_id)
+        for g in groups
+    ]
+    lots = assemble_lots(appraised_photos, comps=comps, groups=lot_groups_clean)
+    lot_zones = {
+        g.lot_key: zone_by_tag.get(g.primary_photo_id, Zone.UNKNOWN)
+        for g in lot_groups_clean
+    }
+    seats = seats_from_groups(lot_groups_clean, sequences, zones=lot_zones)
+    captions_map = {lot.lot_id: lot.caption for lot in lots}
+    lots = apply_lot_rulings(lots, rulings=rulings, operator_approved={})
+
+    decisions = []
+    for lot in lots:
+        decision = price_lot(lot)
+        if decision.needs_deep_comps:
+            decision = replace(
+                decision,
+                reason=grounded_status_reason(grounded_by_lot.get(lot.lot_id)),
+            )
+        decisions.append(stamp_coverage_gap(decision, grounded_by_lot))
+    pristine = list(decisions)
+    decisions = [_apply_human_cap(d, desk.human_caps) for d in decisions]
+    decisions = [
+        replace(d, priority=Priority.SKIP) if d.lot_id in desk.declined else d
+        for d in decisions
+    ]
+    if desk.declined or desk.human_caps:
+        baseline = allocate(
+            pristine,
+            budget_cap=request.budget_cap,
+            auto_send_threshold=request.auto_send_threshold,
+        )
+        pool = ({d.lot_id for d in baseline if d.allocated}
+                - desk.declined) | set(desk.human_caps)
+        seated = {d.lot_id: d for d in allocate(
+            [d for d in decisions if d.lot_id in pool],
+            budget_cap=request.budget_cap,
+            auto_send_threshold=request.auto_send_threshold,
+        )}
+        allocated_decisions = [
+            seated.get(d.lot_id, replace(d, allocated=False, auto_send=False))
+            for d in decisions
+        ]
+    else:
+        allocated_decisions = allocate(
+            decisions,
+            budget_cap=request.budget_cap,
+            auto_send_threshold=request.auto_send_threshold,
+        )
+    summary = summarize(allocated_decisions)
+    queue_res = build_queue(
+        list(emitted_questions),
+        current_rules(),
+        cap=12,
+        lot_rulings=rulings,
+        kept_lot_ids=frozenset(),
+    )
+
+    return _ActiveCycleContext(
+        cycle_id=cycle_id,
+        listing_id=request.listing_id,
+        auction_title=request.auction_title,
+        auction_date=request.auction_date,
+        deadline=request.deadline,
+        venue=request.venue,
+        email_to=request.email_to,
+        budget_cap=request.budget_cap,
+        auto_send_threshold=request.auto_send_threshold,
+        photos=photos,
+        seats=seats,
+        lots=lots,
+        decisions=allocated_decisions,
+        summary=summary,
+        queue=queue_res,
+        captions_map=captions_map,
+        manifest_by_seq={int(p["sequence"]): p for p in photos},
+        is_published_cycle=True,
+    )
+
+
+def _get_active_cycle_state() -> _ActiveCycleContext:
+    with _SERVER_LOCK:
+        bundle = _load_published_cycle_bundle()
+        if bundle is not None:
+            try:
+                return _assemble_published_cycle_state(bundle)
+            except _CYCLE_METADATA_ERRORS as exc:
+                _PUBLISHED_CYCLE_CACHE.clear()
+                print(
+                    f"[!] Published cycle assembly failed ({type(exc).__name__}: {exc}); "
+                    "falling back to Aug-22 state",
+                    file=sys.stderr,
+                )
+        photos, seats, lots, decisions, summary, queue_res, captions_map = get_aug22_state()
+        return _ActiveCycleContext(
+            cycle_id=STATE["cycle_id"],
+            listing_id=STATE["listing_id"],
+            auction_title="August 22 Antique & Estate Auction",
+            auction_date="Saturday, August 22, 2026",
+            deadline="Friday August 21, 8:00 PM CDT",
+            venue="200 Elizabeth Lane, Genoa City, WI",
+            email_to="info@bluetoadauctions.com",
+            budget_cap=STATE["budget_cap"],
+            auto_send_threshold=STATE["auto_send_threshold"],
+            photos=photos,
+            seats=seats,
+            lots=lots,
+            decisions=decisions,
+            summary=summary,
+            queue=queue_res,
+            captions_map=captions_map,
+            manifest_by_seq=_manifest_by_sequence(),
+            is_published_cycle=False,
+        )
+
+
+def _question_revision(cycle_id: str, question) -> int:
+    kind = question.kind.value
+    if kind in ("policy", "appetite"):
+        if hasattr(RULES, "rule_revision"):
+            return int(RULES.rule_revision(
+                SHOP_ID, make_rule_id(SHOP_ID, kind, question.category),
+            ))
+        return 0
+    if kind in ("lot_grouping", "scope"):
+        if hasattr(RULES, "ruling_revision"):
+            return int(RULES.ruling_revision(
+                SHOP_ID,
+                make_ruling_id(
+                    SHOP_ID, cycle_id, kind, question.lot_ids, question.cluster_id,
+                ),
+            ))
+        return 0
+    return 0
 
 
 @app.get("/health")
@@ -723,8 +1008,8 @@ def healthz():
 
 @app.get("/", response_class=HTMLResponse)
 def get_console():
-    photos, seats, lots, decisions, summary, queue_res, captions_map = get_aug22_state()
-    pitch = build_pitch(decisions, captions_map, current_rules())
+    ctx = _get_active_cycle_state()
+    pitch = build_pitch(ctx.decisions, ctx.captions_map, current_rules())
     # Unit tests must stay credential-free and fast. Cloud Run has no
     # PYTEST_CURRENT_TEST, so Gemma runs there (then caches).
     live_client = None if os.environ.get("PYTEST_CURRENT_TEST") else engine.client
@@ -736,29 +1021,47 @@ def get_console():
         pitch, client=live_client, cache_path=cache, telemetry=engine.telemetry,
     )
     audit = _audit_payload()
-    clerk_draft = compile_absentee_email(
-        to="info@bluetoadauctions.com",
-        subject="Absentee Bids - August 22 Antique & Estate Auction (Bidder: Richmond General)",
-        auction_date="Saturday, August 22, 2026",
-        venue="200 Elizabeth Lane, Genoa City, WI",
-        lots=lots,
-        decisions=decisions,
-    )
+    if ctx.is_published_cycle:
+        clerk_draft = compile_absentee_email(
+            to=ctx.email_to,
+            subject=(
+                f"Absentee Bids - {ctx.auction_title} - {ctx.auction_date} "
+                "(Bidder: Richmond General)"
+            ),
+            auction_date=ctx.auction_date,
+            venue=ctx.venue,
+            deadline=ctx.deadline,
+            lots=ctx.lots,
+            decisions=ctx.decisions,
+        )
+    else:
+        clerk_draft = compile_absentee_email(
+            to=ctx.email_to,
+            subject="Absentee Bids - August 22 Antique & Estate Auction (Bidder: Richmond General)",
+            auction_date=ctx.auction_date,
+            venue=ctx.venue,
+            lots=ctx.lots,
+            decisions=ctx.decisions,
+        )
+    question_revisions = {
+        make_question_id(ctx.cycle_id, q): _question_revision(ctx.cycle_id, q)
+        for q in ctx.queue.asked
+    }
     view = CycleView(
-        cycle_id=STATE["cycle_id"],
-        auction_date="Saturday, August 22, 2026",
-        photos_ingested=len(photos),
-        queue=queue_res,
-        decisions=decisions,
-        summary=summary,
-        budget_cap=STATE["budget_cap"],
-        auto_send_threshold=STATE["auto_send_threshold"],
-        captions=captions_map,
-        deadline="Friday August 21, 8:00 PM CDT",
+        cycle_id=ctx.cycle_id,
+        auction_date=ctx.auction_date,
+        photos_ingested=len(ctx.photos),
+        queue=ctx.queue,
+        decisions=ctx.decisions,
+        summary=ctx.summary,
+        budget_cap=ctx.budget_cap,
+        auto_send_threshold=ctx.auto_send_threshold,
+        captions=ctx.captions_map,
+        deadline=ctx.deadline,
         illustrative=False,
-        lots_total=len(lots),
+        lots_total=len(ctx.lots),
         voice=voice,
-        seats=seats,
+        seats=ctx.seats,
         cycle_controls=bool(
             CYCLES and CYCLE_JOBS and CYCLE_JOBS.configured
             and (os.environ.get("OPERATOR_TOKEN") or not os.environ.get("K_SERVICE"))
@@ -767,6 +1070,7 @@ def get_console():
         google_cost_status=audit["google"]["process"]["cost_status"],
         google_cost_usd=audit["google"]["process"]["measured_cost_usd"],
         audit_events=audit["events"][-12:],
+        question_revisions=question_revisions,
     )
     return render_console(view)
 
@@ -785,11 +1089,9 @@ def _manifest_by_sequence() -> dict[int, dict]:
     """
     global _MANIFEST_BY_SEQ
     if _MANIFEST_BY_SEQ is None:
-        manifest_path = Path("data/aug22_gallery_4160518/manifest.json")
-        if not manifest_path.exists():
-            manifest_path = Path("/app/data/aug22_gallery_4160518/manifest.json")
+        manifest_path = _resolve_repo_path("data/aug22_gallery_4160518/manifest.json")
         photos = (json.loads(manifest_path.read_text())["photos"]
-                  if manifest_path.exists() else [])
+                  if manifest_path.is_file() else [])
         _MANIFEST_BY_SEQ = {int(p["sequence"]): p for p in photos}
     return _MANIFEST_BY_SEQ
 
@@ -799,11 +1101,11 @@ _MANIFEST_BY_SEQ: dict[int, dict] | None = None
 
 @app.get("/walk", response_class=HTMLResponse)
 def walk_strip():
-    photos, seats, *_ = get_aug22_state()
+    ctx = _get_active_cycle_state()
     # Seats speak in lot ids (BT-<seq>), the manifest in gallery photo ids.
     # Translate each seat member back to the manifest id at its sequence so
     # the strip can join them; a member that is not a BT id passes through.
-    pid_by_seq = {int(p["sequence"]): str(p["photo_id"]) for p in photos}
+    pid_by_seq = {int(p["sequence"]): str(p["photo_id"]) for p in ctx.photos}
 
     def manifest_pid(member: str) -> str:
         if member.startswith("BT-") and member[3:].isdigit():
@@ -812,11 +1114,11 @@ def walk_strip():
 
     translated = [
         replace(s, photo_ids=tuple(manifest_pid(m) for m in s.photo_ids))
-        for s in seats
+        for s in ctx.seats
     ]
     return render_walk_strip(
-        photos, translated,
-        cycle_id=STATE["cycle_id"], listing_id=STATE["listing_id"],
+        ctx.photos, translated,
+        cycle_id=ctx.cycle_id, listing_id=ctx.listing_id,
     )
 
 
@@ -827,14 +1129,31 @@ def walk_photo(seq: int):
     carries only the force-added evidence images, so the redirect is the normal
     path on Cloud Run; the 404 is reserved for a sequence the manifest never
     listed."""
-    entry = _manifest_by_sequence().get(seq)
+    ctx = _get_active_cycle_state()
+    entry = (
+        ctx.manifest_by_seq.get(seq)
+        if ctx.is_published_cycle
+        else _manifest_by_sequence().get(seq)
+    )
     if entry is None:
         raise HTTPException(status_code=404, detail="no such photo in the manifest")
-    path = Path(entry.get("local_path") or "")
-    if path.is_file():
+    manifest_dir = (
+        None
+        if ctx.is_published_cycle
+        else _resolve_repo_path("data/aug22_gallery_4160518/manifest.json").parent
+    )
+    path = _resolve_local_photo(entry.get("local_path"), manifest_dir=manifest_dir)
+    if path is not None:
         payload = path.read_bytes()
         mime = "image/webp" if payload[:4] == b"RIFF" else "image/jpeg"
         return Response(content=payload, media_type=mime)
+    if ctx.is_published_cycle and entry.get("source_object") and CYCLES is not None:
+        try:
+            payload = CYCLES.objects.get_bytes(str(entry["source_object"]))
+            mime = "image/webp" if payload[:4] == b"RIFF" else "image/jpeg"
+            return Response(content=payload, media_type=mime)
+        except CycleNotFound:
+            pass
     thumb = str(entry.get("thumb_url") or "")
     if thumb.startswith("//"):
         thumb = "https:" + thumb
@@ -845,7 +1164,8 @@ def walk_photo(seq: int):
 
 @app.get("/api/lots")
 def list_lots():
-    _, _, lots, decisions, summary, _, _ = get_aug22_state()
+    ctx = _get_active_cycle_state()
+    lots, decisions, summary = ctx.lots, ctx.decisions, ctx.summary
     by_id = {d.lot_id: d for d in decisions}
     out = []
     for l in lots:
@@ -901,13 +1221,14 @@ def list_lots():
 
 @app.get("/api/questions")
 def list_questions():
-    _, _, _, _, _, queue_res, _ = get_aug22_state()
+    ctx = _get_active_cycle_state()
+    queue_res = ctx.queue
     return {
         "accounting": queue_res.accounting(),
         "asked": [
             {
-                "question_id": make_question_id(STATE["cycle_id"], q),
-                "expected_revision": 0,
+                "question_id": make_question_id(ctx.cycle_id, q),
+                "expected_revision": _question_revision(ctx.cycle_id, q),
                 "kind": q.kind.value,
                 "category": q.category,
                 "prompt": q.prompt,
@@ -920,7 +1241,7 @@ def list_questions():
         ],
         "auto_answered_from_memory": [
             {
-                "question_id": make_question_id(STATE["cycle_id"], q),
+                "question_id": make_question_id(ctx.cycle_id, q),
                 "question": q.prompt,
                 "rule": r.answer,
                 "learned_cycle": r.learned_cycle,
@@ -962,7 +1283,7 @@ def _apply_human_cap(
         decision,
         operator_kept=True,
         max_bid=snapped,
-        all_in=round(snapped * (1.0 + ABSENTEE_FEE), 2),
+        all_in=all_in_cost(snapped),
         needs_human_pricing=False,
         reason="operator cap",
         priority=priority,
@@ -1122,6 +1443,17 @@ def _configured_cycles():
     return CYCLES
 
 
+_CYCLE_METADATA_ERRORS = (
+    CycleNotFound,
+    json.JSONDecodeError,
+    UnicodeDecodeError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+)
+
+
 def _launch_staged_cycle(request) -> dict:
     repo = _configured_cycles()
     if CYCLE_JOBS is None or not CYCLE_JOBS.configured:
@@ -1134,7 +1466,14 @@ def _launch_staged_cycle(request) -> dict:
     except CycleNotFound as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not claimed:
-        status = repo.read_status(request)
+        try:
+            status = repo.read_status(request)
+        except _CYCLE_METADATA_ERRORS:
+            status = CycleStatus.make(
+                request,
+                "running",
+                "launch already claimed; status metadata unavailable",
+            )
         return {"launched": False, "deduplicated": True, "status": status.as_dict()}
     try:
         operation = CYCLE_JOBS.launch(request)
@@ -1144,7 +1483,7 @@ def _launch_staged_cycle(request) -> dict:
         repo.release_launch(request)
         try:
             repo.write_status(CycleStatus.make(request, "failed", str(exc)[:1000]))
-        except CycleConflict:
+        except (CycleConflict, *_CYCLE_METADATA_ERRORS):
             pass
         print(f"[!] Cycle job launch failed for {request.cycle_id}: {exc}", file=sys.stderr)
         raise HTTPException(
@@ -1157,7 +1496,12 @@ def _launch_staged_cycle(request) -> dict:
     try:
         repo.write_status(status)
     except CycleConflict:
-        status = repo.read_status(request)
+        try:
+            status = repo.read_status(request)
+        except _CYCLE_METADATA_ERRORS:
+            pass
+    except _CYCLE_METADATA_ERRORS:
+        pass
     return {"launched": True, "deduplicated": False,
             "operation_name": operation, "status": status.as_dict()}
 
@@ -1176,7 +1520,7 @@ def start_cycle(
     repo = _configured_cycles()
     try:
         request = repo.read_request(shop_id, cycle_id)
-    except (CycleNotFound, ValueError) as exc:
+    except _CYCLE_METADATA_ERRORS as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if not repo.is_ready(request):
         try:
@@ -1185,7 +1529,7 @@ def start_cycle(
             # A simultaneous console click or Eventarc delivery won the race.
             if not repo.is_ready(request):
                 raise
-        except CycleNotFound as exc:
+        except _CYCLE_METADATA_ERRORS as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
     return _launch_staged_cycle(request)
 
@@ -1218,7 +1562,7 @@ def storage_event(
     repo = _configured_cycles()
     try:
         request = repo.read_request(shop_id, cycle_id)
-    except (CycleNotFound, ValueError) as exc:
+    except _CYCLE_METADATA_ERRORS as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return _launch_staged_cycle(request)
 
@@ -1228,11 +1572,17 @@ def current_cycle():
     repo = _configured_cycles()
     try:
         active = repo.get_json(repo.active_name(SHOP_ID))
+        if not isinstance(active, dict) or not isinstance(active.get("cycle_id"), str):
+            raise CycleNotFound("no completed cycle")
         request = repo.read_request(SHOP_ID, active["cycle_id"])
-        return {"active": active, "request": request.as_dict(),
-                "status": repo.read_status(request).as_dict()}
-    except CycleNotFound as exc:
+        status = repo.read_status(request)
+    except _CYCLE_METADATA_ERRORS as exc:
         raise HTTPException(status_code=404, detail="no completed cycle") from exc
+    return {
+        "active": active,
+        "request": request.as_dict(),
+        "status": status.as_dict(),
+    }
 
 
 @app.get("/api/cycles/{cycle_id}")
@@ -1240,11 +1590,15 @@ def cycle_status(cycle_id: str):
     repo = _configured_cycles()
     try:
         request = repo.read_request(SHOP_ID, cycle_id)
-        return {"request": request.as_dict(),
-                "status": repo.read_status(request).as_dict(),
-                "ready": repo.is_ready(request)}
-    except (CycleNotFound, ValueError) as exc:
+        status = repo.read_status(request)
+        ready = repo.is_ready(request)
+    except _CYCLE_METADATA_ERRORS as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "request": request.as_dict(),
+        "status": status.as_dict(),
+        "ready": ready,
+    }
 
 
 @app.post("/api/sheet/elect")
@@ -1259,13 +1613,15 @@ def elect_sheet_lot(
     lot_id = _req_str(body, "lot_id", max_len=64, detail="Missing lot_id or want")
     want = _req_bool(body, "want", detail="Missing lot_id or want")
     with _SERVER_LOCK:
-        _, _, _, decisions, summary, _, _ = get_aug22_state()
+        ctx = _get_active_cycle_state()
+        cycle_id = ctx.cycle_id
+        decisions, summary = ctx.decisions, ctx.summary
         by_id = {d.lot_id: d for d in decisions}
         if lot_id not in by_id:
             raise HTTPException(status_code=404, detail="lot is not on the current sheet")
         before = _desk_snapshot(decisions, summary, [lot_id])
         decision = by_id[lot_id]
-        desk = _read_desk()
+        desk = _read_desk(cycle_id)
         declined = set(desk.declined)
         was_declined = lot_id in declined
         if want:
@@ -1282,16 +1638,16 @@ def elect_sheet_lot(
             declined.discard(lot_id)
         else:
             declined.add(lot_id)
-        _write_desk(declined=declined)
-        _, _, _, after_decisions, after_summary, _, _ = get_aug22_state()
-        after = _desk_snapshot(after_decisions, after_summary, [lot_id])
+        _write_desk(cycle_id=cycle_id, declined=declined)
+        after_ctx = _get_active_cycle_state()
+        after = _desk_snapshot(after_ctx.decisions, after_ctx.summary, [lot_id])
         if want and not after["decisions"][lot_id]["allocated"]:
             if was_declined:
                 declined.add(lot_id)
-                _write_desk(declined=declined)
+                _write_desk(cycle_id=cycle_id, declined=declined)
             raise HTTPException(
                 status_code=409,
-                detail="allocate refused — over the $600 cap",
+                detail=f"allocate refused — over the ${ctx.budget_cap:g} cap",
             )
     AUDIT.record(
         actor="operator",
@@ -1317,11 +1673,15 @@ def price_sheet_lot(
     body = _require_dict_payload(payload)
     cap = _req_finite_float(body, "max_bid")
     lot_id = _req_str(body, "lot_id", max_len=64, detail="Missing lot_id")
+    if cap < BID_INCREMENT:
+        raise HTTPException(status_code=400, detail="max_bid must be at least $5")
     snapped = snap_to_increment(cap)
     if snapped < BID_INCREMENT:
         raise HTTPException(status_code=400, detail="max_bid must be at least $5")
     with _SERVER_LOCK:
-        _, _, _, decisions, summary, _, _ = get_aug22_state()
+        ctx = _get_active_cycle_state()
+        cycle_id = ctx.cycle_id
+        decisions, summary = ctx.decisions, ctx.summary
         by_id = {d.lot_id: d for d in decisions}
         if lot_id not in by_id:
             raise HTTPException(status_code=404, detail="lot is not on the current sheet")
@@ -1332,19 +1692,23 @@ def price_sheet_lot(
                 detail="lot needs a grouping ruling before pricing",
             )
         before = _desk_snapshot(decisions, summary, [lot_id])
-        prev_desk = _read_desk()
+        prev_desk = _read_desk(cycle_id)
         new_caps = dict(prev_desk.human_caps)
         new_caps[lot_id] = snapped
         new_declined = set(prev_desk.declined)
         new_declined.discard(lot_id)
-        _write_desk(declined=new_declined, human_caps=new_caps)
-        _, _, _, after_decisions, after_summary, _, _ = get_aug22_state()
-        after = _desk_snapshot(after_decisions, after_summary, [lot_id])
+        _write_desk(cycle_id=cycle_id, declined=new_declined, human_caps=new_caps)
+        after_ctx = _get_active_cycle_state()
+        after = _desk_snapshot(after_ctx.decisions, after_ctx.summary, [lot_id])
         if not after["decisions"][lot_id]["allocated"]:
-            _write_desk(declined=prev_desk.declined, human_caps=prev_desk.human_caps)
+            _write_desk(
+                cycle_id=cycle_id,
+                declined=prev_desk.declined,
+                human_caps=prev_desk.human_caps,
+            )
             raise HTTPException(
                 status_code=409,
-                detail="allocate refused — over the $600 cap",
+                detail=f"allocate refused — over the ${ctx.budget_cap:g} cap",
             )
     AUDIT.record(
         actor="operator",
@@ -1364,14 +1728,20 @@ def price_sheet_lot(
     }
 
 
-def _bt_id_for_seq(seq) -> str:
-    if isinstance(seq, bool):
+def _bt_id_for_seq(seq, manifest_by_seq: dict[int, dict] | None = None) -> str:
+    if isinstance(seq, (bool, float)):
         raise HTTPException(status_code=400, detail="seq_a and seq_b must be integers")
-    try:
-        n = int(seq)
-    except (TypeError, ValueError):
+    if isinstance(seq, int):
+        n = seq
+    elif isinstance(seq, str):
+        try:
+            n = int(seq.strip())
+        except ValueError:
+            raise HTTPException(status_code=400, detail="seq_a and seq_b must be integers")
+    else:
         raise HTTPException(status_code=400, detail="seq_a and seq_b must be integers")
-    if _manifest_by_sequence().get(n) is None:
+    lookup = _manifest_by_sequence() if manifest_by_seq is None else manifest_by_seq
+    if lookup.get(n) is None:
         raise HTTPException(status_code=404, detail="no such photo in the manifest")
     return f"BT-{n:03d}"
 
@@ -1393,15 +1763,19 @@ def walk_edge(
     )
     if status not in {"approved", "rejected"}:
         raise HTTPException(status_code=400, detail="status must be approved or rejected")
-    a = _bt_id_for_seq(body.get("seq_a"))
-    b = _bt_id_for_seq(body.get("seq_b"))
-    if a == b:
-        raise HTTPException(status_code=400, detail="need two distinct photos")
-    pair = frozenset({a, b})
     with _SERVER_LOCK:
-        _, seats, *_ = get_aug22_state()
-        before = {"same_lot": _same_lot(seats, a, b), "photo_a": a, "photo_b": b}
-        desk = _read_desk()
+        ctx = _get_active_cycle_state()
+        cycle_id = ctx.cycle_id
+        manifest_seq = (
+            ctx.manifest_by_seq if ctx.is_published_cycle else _manifest_by_sequence()
+        )
+        a = _bt_id_for_seq(body.get("seq_a"), manifest_seq)
+        b = _bt_id_for_seq(body.get("seq_b"), manifest_seq)
+        if a == b:
+            raise HTTPException(status_code=400, detail="need two distinct photos")
+        pair = frozenset({a, b})
+        before = {"same_lot": _same_lot(ctx.seats, a, b), "photo_a": a, "photo_b": b}
+        desk = _read_desk(cycle_id)
         approved = set(desk.walk_approved)
         rejected = set(desk.walk_rejected)
         if status == "approved":
@@ -1410,9 +1784,9 @@ def walk_edge(
         else:
             approved.discard(pair)
             rejected.add(pair)
-        _write_desk(walk_approved=approved, walk_rejected=rejected)
-        _, seats, *_ = get_aug22_state()
-        after = {"same_lot": _same_lot(seats, a, b), "photo_a": a, "photo_b": b}
+        _write_desk(cycle_id=cycle_id, walk_approved=approved, walk_rejected=rejected)
+        after_ctx = _get_active_cycle_state()
+        after = {"same_lot": _same_lot(after_ctx.seats, a, b), "photo_a": a, "photo_b": b}
     AUDIT.record(
         actor="operator",
         kind="walk_edge",
@@ -1439,95 +1813,140 @@ def answer_question(
     payload: dict = Body(...),
     x_operator_token: str | None = Header(default=None),
 ):
+    """Record or promote an operator answer on the current desk queue.
+
+    ``appraisal_source="cached_sheet"`` and ``pending_reappraisal=False`` are
+    explicitly fail-closed: ``lot_grouping`` rulings recompute allocation
+    deterministically in-process, ``scope`` / ``policy`` / ``appetite`` persist
+    to ``RULES`` for queue auto-answering and future cycles without invoking
+    live Vertex re-appraisal, and object-specific ``mark`` / ``condition``
+    answers are audited only (explicit re-appraisal uses ``POST /api/appraise``).
+    """
     _require_operator(x_operator_token)
     body = _require_dict_payload(payload)
     qid = _req_str(body, "question_id", max_len=128, detail="Missing question_id or answer")
     ans = _req_str(body, "answer", max_len=4000, detail="Missing question_id or answer")
     expected_rev = _opt_revision(body)
 
-    photos, seats, lots, decisions, summary, queue_res, captions = get_aug22_state()
-    by_id = {make_question_id(STATE["cycle_id"], q): q for q in queue_res.asked}
-    question = by_id.get(qid)
-    if question is None:
-        if expected_rev is not None:
+    unpromoted_result = None
+    with _SERVER_LOCK:
+        ctx = _get_active_cycle_state()
+        cycle_id = ctx.cycle_id
+        decisions, summary, queue_res = ctx.decisions, ctx.summary, ctx.queue
+        by_id = {make_question_id(cycle_id, q): q for q in queue_res.asked}
+        question = by_id.get(qid)
+        if question is None:
+            if expected_rev is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="question or authority revision is stale; reload the queue",
+                )
             raise HTTPException(
-                status_code=409,
-                detail="question or authority revision is stale; reload the queue",
+                status_code=404, detail="question is not on the current desk queue",
             )
-        raise HTTPException(
-            status_code=404, detail="question is not on the current desk queue",
-        )
 
-    before = {
-        "asked": len(queue_res.asked),
-        "auto_answered": len(queue_res.auto_answered),
-        "allocated": [d.lot_id for d in decisions if d.allocated],
-        "committed_max": summary.committed_max,
-        "committed_all_in": summary.committed_all_in,
-        "decisions": {
-            decision.lot_id: {
-                "allocated": decision.allocated,
-                "mechanic": decision.mechanic.value,
-                "unit_count": decision.unit_count,
-                "units_wanted": decision.units_wanted,
-                "max_bid": decision.max_bid,
-                "committed_max": decision.committed_max,
+        before = {
+            "asked": len(queue_res.asked),
+            "auto_answered": len(queue_res.auto_answered),
+            "allocated": [d.lot_id for d in decisions if d.allocated],
+            "committed_max": summary.committed_max,
+            "committed_all_in": summary.committed_all_in,
+            "decisions": {
+                decision.lot_id: {
+                    "allocated": decision.allocated,
+                    "mechanic": decision.mechanic.value,
+                    "unit_count": decision.unit_count,
+                    "units_wanted": decision.units_wanted,
+                    "max_bid": decision.max_bid,
+                    "committed_max": decision.committed_max,
+                }
+                for decision in decisions
+                if decision.lot_id in question.lot_ids
+            },
+        }
+
+        promoted = learn([(question, ans)], cycle=cycle_id)
+        learned_rulings = learn_rulings([(question, ans)], cycle=cycle_id)
+        stored = None
+        authority_type = None
+        if not promoted and not learned_rulings:
+            unpromoted_result = {
+                "status": "recorded",
+                "promoted": False,
+                "reason": (
+                    "object-specific answers are audited only and do not "
+                    "re-appraise cached lots or become standing memory"
+                ),
+                "question_id": qid,
+                "affected_lots": list(question.lot_ids),
+                "before": before,
+                "after": before,
+                "appraisal_source": "cached_sheet",
+                "pending_reappraisal": False,
             }
-            for decision in decisions
-            if decision.lot_id in question.lot_ids
-        },
-    }
+        else:
+            try:
+                if learned_rulings:
+                    ruling = learned_rulings[0]
+                    stored = RULES.put_ruling(LotRulingRecord(
+                        shop_id=SHOP_ID,
+                        cycle_id=cycle_id,
+                        kind=ruling.kind,
+                        lot_ids=ruling.lot_ids,
+                        cluster_id=ruling.cluster_id,
+                        answer=ruling.answer,
+                        source_question_id=qid,
+                        actor=_operator_actor(),
+                    ), expected_revision=expected_rev)
+                    authority_type = "lot_ruling"
+                else:
+                    new_rule = promoted[0]
+                    stored = RULES.put(StandingRuleRecord(
+                        shop_id=SHOP_ID,
+                        kind=new_rule.kind,
+                        category=new_rule.category,
+                        answer=new_rule.answer,
+                        learned_cycle=new_rule.learned_cycle,
+                        source_question_id=qid,
+                        actor=_operator_actor(),
+                    ), expected_revision=expected_rev)
+                    authority_type = "standing_policy"
+            except MemoryConflict as e:
+                raise HTTPException(status_code=409, detail=str(e)) from e
 
-    promoted = learn([(question, ans)], cycle=STATE["cycle_id"])
-    learned_rulings = learn_rulings([(question, ans)], cycle=STATE["cycle_id"])
-    stored = None
-    authority_type = None
-    if not promoted and not learned_rulings:
+            after_ctx = _get_active_cycle_state()
+            after_decisions = after_ctx.decisions
+            after_summary = after_ctx.summary
+            after_queue = after_ctx.queue
+            after = {
+                "asked": len(after_queue.asked),
+                "auto_answered": len(after_queue.auto_answered),
+                "allocated": [d.lot_id for d in after_decisions if d.allocated],
+                "committed_max": after_summary.committed_max,
+                "committed_all_in": after_summary.committed_all_in,
+                "decisions": {
+                    decision.lot_id: {
+                        "allocated": decision.allocated,
+                        "mechanic": decision.mechanic.value,
+                        "unit_count": decision.unit_count,
+                        "units_wanted": decision.units_wanted,
+                        "max_bid": decision.max_bid,
+                        "committed_max": decision.committed_max,
+                    }
+                    for decision in after_decisions
+                    if decision.lot_id in question.lot_ids
+                },
+            }
+            standing_rules_count = len(current_rules())
+            lot_rulings_count = len(current_rulings(cycle_id))
+
+    if unpromoted_result is not None:
         AUDIT.record(
             actor="operator",
             kind="answer",
             detail={"question_id": qid, "status": "recorded", "promoted": False},
         )
-        return {
-            "status": "recorded",
-            "promoted": False,
-            "reason": "object-specific answers do not become standing memory",
-            "question_id": qid,
-            "affected_lots": list(question.lot_ids),
-            "before": before,
-            "after": before,
-            "appraisal_source": "cached_sheet",
-            "pending_reappraisal": False,
-        }
-
-    try:
-        if learned_rulings:
-            ruling = learned_rulings[0]
-            stored = RULES.put_ruling(LotRulingRecord(
-                shop_id=SHOP_ID,
-                cycle_id=STATE["cycle_id"],
-                kind=ruling.kind,
-                lot_ids=ruling.lot_ids,
-                cluster_id=ruling.cluster_id,
-                answer=ruling.answer,
-                source_question_id=qid,
-                actor=_operator_actor(),
-            ), expected_revision=expected_rev)
-            authority_type = "lot_ruling"
-        else:
-            new_rule = promoted[0]
-            stored = RULES.put(StandingRuleRecord(
-                shop_id=SHOP_ID,
-                kind=new_rule.kind,
-                category=new_rule.category,
-                answer=new_rule.answer,
-                learned_cycle=new_rule.learned_cycle,
-                source_question_id=qid,
-                actor=_operator_actor(),
-            ), expected_revision=expected_rev)
-            authority_type = "standing_policy"
-    except MemoryConflict as e:
-        raise HTTPException(status_code=409, detail=str(e)) from e
+        return unpromoted_result
 
     AUDIT.record(
         actor="operator",
@@ -1538,26 +1957,6 @@ def answer_question(
             "authority_type": authority_type,
         },
     )
-    _, _, _, after_decisions, after_summary, after_queue, _ = get_aug22_state()
-    after = {
-        "asked": len(after_queue.asked),
-        "auto_answered": len(after_queue.auto_answered),
-        "allocated": [d.lot_id for d in after_decisions if d.allocated],
-        "committed_max": after_summary.committed_max,
-        "committed_all_in": after_summary.committed_all_in,
-        "decisions": {
-            decision.lot_id: {
-                "allocated": decision.allocated,
-                "mechanic": decision.mechanic.value,
-                "unit_count": decision.unit_count,
-                "units_wanted": decision.units_wanted,
-                "max_bid": decision.max_bid,
-                "committed_max": decision.committed_max,
-            }
-            for decision in after_decisions
-            if decision.lot_id in question.lot_ids
-        },
-    }
     return {
         "status": "applied",
         "promoted": True,
@@ -1591,15 +1990,16 @@ def answer_question(
             or before["allocated"] != after["allocated"]
             or before["decisions"] != after["decisions"]
         ),
-        "standing_rules_count": len(current_rules()),
-        "lot_rulings_count": len(current_rulings()),
+        "standing_rules_count": standing_rules_count,
+        "lot_rulings_count": lot_rulings_count,
     }
 
 
 @app.get("/api/memory")
 def list_memory():
+    ctx = _get_active_cycle_state()
     rules = current_rules()
-    rulings = current_rulings()
+    rulings = current_rulings(ctx.cycle_id)
     return {
         "backend": getattr(RULES, "backend_name", "unknown"),
         "durable": bool(getattr(RULES, "durable", False)),
@@ -1719,14 +2119,27 @@ def decompose_live(
 
 @app.get("/api/email", response_class=PlainTextResponse)
 def get_absentee_email():
-    _, _, lots, decisions, _, _, _ = get_aug22_state()
+    ctx = _get_active_cycle_state()
+    if ctx.is_published_cycle:
+        return compile_absentee_email(
+            to=ctx.email_to,
+            subject=(
+                f"Absentee Bids - {ctx.auction_title} - {ctx.auction_date} "
+                "(Bidder: Richmond General)"
+            ),
+            auction_date=ctx.auction_date,
+            venue=ctx.venue,
+            deadline=ctx.deadline,
+            lots=ctx.lots,
+            decisions=ctx.decisions,
+        )
     return compile_absentee_email(
-        to="info@bluetoadauctions.com",
+        to=ctx.email_to,
         subject="Absentee Bids - August 22 Antique & Estate Auction (Bidder: Richmond General)",
-        auction_date="Saturday, August 22, 2026",
-        venue="200 Elizabeth Lane, Genoa City, WI",
-        lots=lots,
-        decisions=decisions,
+        auction_date=ctx.auction_date,
+        venue=ctx.venue,
+        lots=ctx.lots,
+        decisions=ctx.decisions,
     )
 
 

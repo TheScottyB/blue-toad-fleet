@@ -1,8 +1,8 @@
 """The canonical rerun must agree three ways: find the fixture caches, seal
-pipeline_state.json where media/video_manifest.json points, and keep the money
-artifacts on their protected historical paths. This exact drift — cache lookup
-following --output-dir, state sealing where the facts collector never looks —
-burned two aborted full-price runs on 2026-08-29."""
+data/aug22_gallery_4160518/pipeline_state.json where scripts/seal_aug22_artifacts.py
+and src/server.py expect it, and keep the money artifacts on their protected
+historical paths. This exact drift — cache lookup following --output-dir, state
+sealing elsewhere — burned two aborted full-price runs on 2026-08-29."""
 
 from pathlib import Path
 

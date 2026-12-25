@@ -39,6 +39,14 @@ _PHOTO_PATTERN = re.compile(
     r"onClick=\"DisplayFullImage\((\d+),(\d+),(\d+)\)\"><img src=\"([^\"]+)\".*?<center><b>(.*?)</b></center>",
     re.DOTALL,
 )
+_HTML_HOSTS = frozenset({"www.auctionzip.com", "auctionzip.com"})
+_IMAGE_HOSTS = frozenset({"content.auctionzip.com", "www.auctionzip.com", "auctionzip.com"})
+_MAX_HTML_BYTES = 16 * 1024 * 1024
+_MAX_IMAGE_BYTES = 32 * 1024 * 1024
+
+
+class WafChallenge(RuntimeError):
+    """AuctionZip's WAF asked for a browser challenge."""
 
 @dataclass(frozen=True)
 class DownloadResult:
@@ -92,8 +100,55 @@ def _normalise_mime(value: str) -> str:
     value = (value or "").split(";", 1)[0].strip().casefold()
     return {"image/jpg": "image/jpeg", "image/x-png": "image/png"}.get(value, value)
 
-def fetch_photopanel_html(listing_id: str, feed: str = "129") -> str:
-    url = f"https://www.auctionzip.com/cgi-bin/photopanel.cgi?listingid={listing_id}&feed={feed}&gid=0&category=0&zip=&kwd=&PageImages=0"
+def _validate_https_host(
+    url: str,
+    allowed_hosts: set[str] | frozenset[str],
+    label: str,
+) -> str:
+    cleaned = (url or "").strip()
+    candidate = "https:" + cleaned if cleaned.startswith("//") else cleaned
+    parsed = urllib.parse.urlsplit(candidate)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not parsed.netloc or host not in allowed_hosts:
+        raise ValueError(f"invalid {label} URL (disallowed scheme or host): {url!r}")
+    return candidate
+
+
+def _header_get(headers, name: str) -> str | None:
+    if headers is None:
+        return None
+    val = headers.get(name) if hasattr(headers, "get") else None
+    if val is not None:
+        return str(val)
+    if hasattr(headers, "items"):
+        target = name.casefold()
+        for k, v in headers.items():
+            if str(k).casefold() == target and v is not None:
+                return str(v)
+    return None
+
+
+def _is_waf_challenge(resp) -> bool:
+    headers = getattr(resp, "headers", None)
+    waf = (_header_get(headers, "x-amzn-waf-action") or "").strip().lower()
+    return waf == "challenge" or getattr(resp, "status", None) == 202
+
+
+def fetch_photopanel_html(
+    listing_id: str,
+    feed: str = "129",
+    *,
+    opener=urllib.request.urlopen,
+) -> str:
+    listing_str = str(listing_id or "").strip()
+    feed_str = str(feed or "").strip()
+    if not listing_str.isdigit() or not feed_str.isdigit():
+        raise ValueError("listing_id and feed must be numeric")
+    url = _validate_https_host(
+        f"https://www.auctionzip.com/cgi-bin/photopanel.cgi?listingid={listing_str}&feed={feed_str}&gid=0&category=0&zip=&kwd=&PageImages=0",
+        _HTML_HOSTS,
+        "photopanel",
+    )
     req = urllib.request.Request(
         url,
         headers={
@@ -101,8 +156,13 @@ def fetch_photopanel_html(listing_id: str, feed: str = "129") -> str:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         },
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return resp.read().decode("utf-8", errors="ignore")
+    with opener(req, timeout=20) as resp:
+        final_url = getattr(resp, "geturl", lambda: None)()
+        if isinstance(final_url, str):
+            _validate_https_host(final_url, _HTML_HOSTS, "redirected photopanel")
+        if _is_waf_challenge(resp):
+            raise WafChallenge(f"WAF challenge on {url} (HTTP {getattr(resp, 'status', '?')})")
+        return _read_bounded(resp, _MAX_HTML_BYTES).decode("utf-8", errors="ignore")
 
 def _read_bounded(resp, max_bytes: int) -> bytes:
     """Read at most `max_bytes` from `resp`, falling back when test stubs omit size args."""
@@ -123,19 +183,22 @@ def download_image(
     referer: str = "https://www.auctionzip.com/",
     opener=urllib.request.urlopen,
     allowed_hosts: frozenset[str] | None = None,
-    max_bytes: int | None = None,
+    max_bytes: int | None = _MAX_IMAGE_BYTES,
 ) -> DownloadResult:
     if url.startswith("//"):
         url = "https:" + url
 
-    if allowed_hosts is not None:
-        if ".." in dest_path.parts:
-            return DownloadResult(False, f"unsafe destination path: {dest_path}")
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in allowed_hosts:
-            return DownloadResult(
-                False, f"invalid image URL (disallowed scheme or host): {url!r}"
-            )
+    if ".." in dest_path.parts:
+        return DownloadResult(False, f"unsafe destination path: {dest_path}")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return DownloadResult(
+            False, f"invalid image URL (disallowed scheme or host): {url!r}"
+        )
+    if allowed_hosts is not None and (parsed.hostname or "").lower() not in allowed_hosts:
+        return DownloadResult(
+            False, f"invalid image URL (disallowed scheme or host): {url!r}"
+        )
 
     if dest_path.exists() and dest_path.stat().st_size > 0:
         existing = _result(dest_path.read_bytes())
@@ -152,18 +215,27 @@ def download_image(
     for attempt in range(max_retries):
         try:
             with opener(req, timeout=15) as resp:
-                if allowed_hosts is not None:
-                    final_url = getattr(resp, "geturl", lambda: None)()
-                    if isinstance(final_url, str):
-                        final_parsed = urllib.parse.urlsplit(final_url)
-                        if (
-                            final_parsed.scheme != "https"
-                            or (final_parsed.hostname or "").lower() not in allowed_hosts
-                        ):
-                            raise ValueError(
-                                f"invalid redirected image URL (disallowed scheme or host): {final_url!r}"
-                            )
-                content_type = _normalise_mime(str(resp.headers.get("Content-Type") or ""))
+                final_url = getattr(resp, "geturl", lambda: None)()
+                if isinstance(final_url, str):
+                    final_parsed = urllib.parse.urlsplit(final_url)
+                    if final_parsed.scheme != "https" or not final_parsed.netloc:
+                        raise ValueError(
+                            f"invalid redirected image URL (disallowed scheme or host): {final_url!r}"
+                        )
+                    if (
+                        allowed_hosts is not None
+                        and (final_parsed.hostname or "").lower() not in allowed_hosts
+                    ):
+                        raise ValueError(
+                            f"invalid redirected image URL (disallowed scheme or host): {final_url!r}"
+                        )
+                if _is_waf_challenge(resp):
+                    raise WafChallenge(
+                        f"WAF challenge on {url} (HTTP {getattr(resp, 'status', '?')})"
+                    )
+                content_type = _normalise_mime(
+                    _header_get(getattr(resp, "headers", None), "Content-Type") or ""
+                )
                 if not content_type.casefold().startswith("image/"):
                     raise ValueError(
                         f"response content type is {content_type or 'missing'}, not image/*")
@@ -176,6 +248,9 @@ def download_image(
                         f"response declares {content_type}, bytes are {result.mime_type}")
                 _atomic_write(dest_path, data)
                 return result
+        except WafChallenge as e:
+            print(f"[-] WAF challenge for {url}: {e}", file=sys.stderr)
+            return DownloadResult(False, str(e))
         except Exception as e:
             if attempt == max_retries - 1:
                 print(f"[-] Failed to download {url}: {e}", file=sys.stderr)
@@ -189,9 +264,12 @@ def cache_gallery(
     max_workers: int = 8,
     download_images: bool = True,
 ) -> int:
+    if max_workers < 1:
+        raise ValueError(f"workers must be >= 1, got {max_workers}")
     out = Path(output_dir)
     images_dir = out / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
+    resolved_images_dir = images_dir.resolve()
 
     print(f"[*] Fetching photopanel manifest for listing {listing_id}...")
     html = fetch_photopanel_html(listing_id)
@@ -207,15 +285,17 @@ def cache_gallery(
     for listing, seq, feed, img_src, caption in matches:
         seq_num = int(seq)
         clean_cap = clean_caption(caption)
-        
+
         photo_id_match = re.search(r"/(\d+)(?:_th|_fl)?$", img_src)
         photo_id = photo_id_match.group(1) if photo_id_match else f"fp_{seq_num:03d}"
-        
+
         img_filename = f"{seq_num:03d}_{photo_id}.jpg"
         img_dest = images_dir / img_filename
-        
+        if not img_dest.resolve().is_relative_to(resolved_images_dir):
+            raise ValueError(f"unsafe image destination path: {img_dest}")
+
         thumb_url = img_src if img_src.startswith("http") or img_src.startswith("//") else f"https://content.auctionzip.com{img_src}"
-        
+
         manifest_entries.append({
             "sequence": seq_num,
             "photo_id": photo_id,
@@ -233,7 +313,13 @@ def cache_gallery(
         success = 0
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_to_entry = {
-                executor.submit(download_image, e["full_url"], Path(e["local_path"])): e
+                executor.submit(
+                    download_image,
+                    e["full_url"],
+                    Path(e["local_path"]),
+                    allowed_hosts=_IMAGE_HOSTS,
+                    max_bytes=_MAX_IMAGE_BYTES,
+                ): e
                 for e in manifest_entries
             }
             for future in as_completed(future_to_entry):

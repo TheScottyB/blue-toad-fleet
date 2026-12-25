@@ -3,12 +3,11 @@ tests/test_engine.py — Unit tests for AppraisalEngine and live Vertex AI integ
 """
 
 from threading import Event
-from unittest.mock import MagicMock, patch
 
 import pytest
 from starlette.testclient import TestClient
 
-from src.appraisal import StandingRule, QuestionKind, Confidence
+from src.appraisal import QuestionKind, Confidence
 from src.appraiser import AppraisalEngine
 from src.appraiser.images import ImageTooSmall, is_appraisal_grade
 from src.server import app

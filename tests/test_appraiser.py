@@ -1,4 +1,3 @@
-import pytest
 from src.appraisal import QuestionKind, StandingRule
 from src.appraiser import (
     APPRAISAL_MODEL, APPRAISAL_SCHEMA, ModelTier, TRIAGE_MODEL, TRIAGE_SCHEMA,

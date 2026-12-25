@@ -8,9 +8,9 @@ GCP project, an OAuth consent screen, or a single API key.
 
     make demo
 
-In production the seeded lots come from the Appraiser (Gemini 3.5 multimodal
-over the gallery drop) and the comps from the Comps agent. Everything
-downstream of that point is exactly this code.
+In production the seeded lots come from the Appraiser (Gemini 3.5 Flash-Lite
+triage + Gemini 3.6 Flash multimodal over the gallery drop) and the comps from
+the Comps agent. Everything downstream of that point is exactly this code.
 """
 import json
 import pathlib

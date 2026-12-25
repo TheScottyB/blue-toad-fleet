@@ -98,3 +98,64 @@ def test_engine_records_provider_usage_and_fallback(monkeypatch):
     assert result["model_used"] == "gemini-2.5-flash"
     assert [row.status for row in telemetry.calls] == ["failed", "succeeded"]
     assert telemetry.calls[1].fallback is True
+
+
+def test_aggregate_all_failed_is_unavailable():
+    telemetry = UsageTelemetry("cycle-fail", rates_usd_per_million={"model-a": (1.0, 2.0)})
+    for retry in (0, 1):
+        with pytest.raises(RuntimeError):
+            telemetry.call(
+                stage="triage",
+                model="model-a",
+                retry_index=retry,
+                fallback=bool(retry),
+                invoke=lambda: (_ for _ in ()).throw(RuntimeError("down")),
+            )
+    summary = telemetry.aggregate()["summary"]
+    assert summary["request_count"] == 2
+    assert summary["failed_request_count"] == 2
+    assert summary["cost_status"] == "unavailable"
+    assert summary["measured_cost_usd"] is None
+    assert summary["input_tokens"] is None
+    assert summary["output_tokens"] is None
+
+
+def test_aggregate_multi_call_measured_sums_tokens_and_cost():
+    telemetry = UsageTelemetry(
+        "cycle-ok",
+        rates_usd_per_million={"model-a": (1.0, 2.0), "model-b": (0.5, 4.0)},
+    )
+    telemetry.call(
+        stage="triage", model="model-a", retry_index=0, fallback=False,
+        invoke=lambda: _response(1000, 500),
+    )
+    telemetry.call(
+        stage="appraisal", model="model-b", retry_index=0, fallback=False,
+        invoke=lambda: _response(2000, 250),
+    )
+    summary = telemetry.aggregate()["summary"]
+    assert summary["cost_status"] == "measured"
+    assert summary["failed_request_count"] == 0
+    assert summary["input_tokens"] == 3000
+    assert summary["output_tokens"] == 750
+    # (1000*1 + 500*2)/1e6 + (2000*0.5 + 250*4)/1e6 = 0.002 + 0.002 = 0.004
+    assert summary["measured_cost_usd"] == pytest.approx(0.004)
+
+
+def test_aggregate_mixed_failed_and_measured_is_partial():
+    telemetry = UsageTelemetry("cycle-mix", rates_usd_per_million={"model-a": (2.0, 4.0)})
+    with pytest.raises(RuntimeError):
+        telemetry.call(
+            stage="triage", model="model-a", retry_index=0, fallback=False,
+            invoke=lambda: (_ for _ in ()).throw(RuntimeError("timeout")),
+        )
+    telemetry.call(
+        stage="triage", model="model-a", retry_index=1, fallback=False,
+        invoke=lambda: _response(500, 100),
+    )
+    summary = telemetry.aggregate()["summary"]
+    assert summary["cost_status"] == "partial"
+    assert summary["failed_request_count"] == 1
+    assert summary["input_tokens"] is None
+    assert summary["output_tokens"] is None
+    assert summary["measured_cost_usd"] == pytest.approx(0.0014)

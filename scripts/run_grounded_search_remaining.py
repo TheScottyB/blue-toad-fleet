@@ -11,7 +11,9 @@ reads grounded_prices.json only. Resume-safe.
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -78,13 +80,13 @@ def search_one(lot_row: dict) -> dict:
 
 
 def remaining_lots():
-    from src.server import get_aug22_state
+    from src.pipeline import load_aug22_lots
     already = load_grounded_prices()
     photos = json.loads((DATA / "manifest.json").read_text())["photos"]
     seq = {f"BT-{p['sequence']:03d}": p for p in photos}
     triage = json.loads((DATA / "triage_results.json").read_text())
     triage_by_photo = {t.get("photo_id"): t for t in triage}
-    _, _, lots, _, _, _, _ = get_aug22_state()
+    _, _, lots, _, _, _ = load_aug22_lots()
     out = []
     for lot in lots:
         if lot.lot_id in already:
@@ -98,6 +100,23 @@ def remaining_lots():
         })
     out.sort(key=lambda r: r["lot_id"])
     return out
+
+
+def _atomic_write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(payload, indent=1)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def main() -> int:
@@ -138,7 +157,9 @@ def main() -> int:
             print(f"  [{completed}/{len(todo)}] {row['lot_id']} {mark:>7}  {span:>16}  "
                   f"{row['sold_comp_count']} comps  {notes_ok}/3 notes  "
                   f"{len(row['sources'])} src", flush=True)
-            CACHE.write_text(json.dumps(sorted(results, key=lambda r: r["lot_id"]), indent=1))
+            _atomic_write_json(
+                CACHE, sorted(results, key=lambda r: r["lot_id"]),
+            )
 
     with_notes = sum(1 for r in results if any((n or {}).get("prose")
                                                for n in (r.get("notes") or [])))

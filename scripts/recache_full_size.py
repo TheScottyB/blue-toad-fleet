@@ -25,11 +25,19 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.cache_gallery import DownloadResult, _atomic_json, download_image
+from scripts.cache_gallery import (
+    _IMAGE_HOSTS, _MAX_IMAGE_BYTES, DownloadResult, _atomic_json, download_image,
+)
 from src.appraiser.images import full_size_url
 
 def fetch(url: str, dest: Path, retries: int = 3) -> DownloadResult:
-    return download_image(url, dest, max_retries=retries)
+    return download_image(
+        url,
+        dest,
+        max_retries=retries,
+        allowed_hosts=_IMAGE_HOSTS,
+        max_bytes=_MAX_IMAGE_BYTES,
+    )
 
 
 def main() -> int:

@@ -194,8 +194,8 @@ def run_cycle() -> int:
     except Exception:
         pass
 
-    repo.write_status(CycleStatus.make(request, "running", "Cloud Run Job started"))
     try:
+        repo.write_status(CycleStatus.make(request, "running", "Cloud Run Job started"))
         with tempfile.TemporaryDirectory(prefix=f"btf-{cycle_id}-") as tmp:
             root = Path(tmp)
             data_dir = repo.materialize_input(request, root / "input")
@@ -203,7 +203,7 @@ def run_cycle() -> int:
             output_dir.mkdir(parents=True, exist_ok=True)
 
             # Import here so status can record an initialization failure.
-            from scripts.run_vertex_pipeline import (
+            from src.pipeline import (
                 PipelineConfig, execute_pipeline,
             )
             standing_rules = _load_standing_rules(request.shop_id)
@@ -249,11 +249,15 @@ def run_cycle() -> int:
         return 0
     except Exception as exc:
         detail = f"{type(exc).__name__}: {exc}"[:1000]
-        repo.write_status(CycleStatus.make(request, "failed", detail))
-        # Cloud Run's execution retry can run immediately, and an operator can
-        # relaunch after fixing credentials or quota. A succeeded run keeps the
-        # claim, so duplicate READY deliveries remain harmless.
-        repo.release_launch(request)
+        try:
+            repo.write_status(CycleStatus.make(request, "failed", detail))
+        except Exception:
+            pass
+        finally:
+            # Cloud Run's execution retry can run immediately, and an operator can
+            # relaunch after fixing credentials or quota. A succeeded run keeps the
+            # claim, so duplicate READY deliveries remain harmless.
+            repo.release_launch(request)
         traceback.print_exc()
         raise
 

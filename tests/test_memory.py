@@ -1,11 +1,10 @@
 """Durable standing-rule store. No Firestore, no Vertex."""
 
 import json
-from pathlib import Path
 
 import pytest
 
-from src.appraisal import Question, QuestionKind, StandingRule, learn, learn_rulings
+from src.appraisal import Question, QuestionKind, StandingRule, learn
 from src.memory.ids import (
     make_question_id, make_rule_id, make_ruling_id, normalize_category,
 )

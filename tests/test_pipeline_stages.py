@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.run_vertex_pipeline import (
+from src.pipeline import (
     AppraisalStageResult,
     DecisionStageResult,
     IntakeStageResult,
@@ -51,10 +51,15 @@ def test_pipeline_config_rejects_missing_metadata_and_invalid_budget():
 
 
 def test_runner_core_has_no_process_exit_or_import_path_mutation():
-    source = Path("scripts/run_vertex_pipeline.py").read_text()
-    assert "sys.exit(" not in source
-    assert "sys.path" not in source
-    assert ".__dict__" not in source
+    for rel in (
+        "src/pipeline/runner.py",
+        "src/pipeline/aug22.py",
+        "scripts/run_vertex_pipeline.py",
+    ):
+        source = Path(rel).read_text()
+        assert "sys.exit(" not in source, rel
+        assert "sys.path" not in source, rel
+        assert ".__dict__" not in source, rel
 
 
 def test_pipeline_result_is_a_named_typed_boundary():
@@ -95,7 +100,7 @@ def test_batch_boundary_filters_superset_cache_and_rejects_missing_or_duplicate(
 
 
 def test_operator_rulings_derive_only_from_kinded_entries():
-    from scripts.run_vertex_pipeline import operator_lot_rulings
+    from src.pipeline import operator_lot_rulings
     from src.appraisal import QuestionKind
 
     approvals = {
@@ -119,7 +124,7 @@ def test_operator_approved_has_no_duplicate_literal_keys():
     import ast
     from pathlib import Path
 
-    source = Path(__file__).resolve().parents[1] / "scripts/run_vertex_pipeline.py"
+    source = Path(__file__).resolve().parents[1] / "src/pipeline/aug22.py"
     tree = ast.parse(source.read_text())
     for node in ast.walk(tree):
         if (isinstance(node, ast.Assign)

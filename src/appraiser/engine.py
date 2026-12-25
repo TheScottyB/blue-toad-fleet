@@ -12,6 +12,7 @@ and seamless offline operation.
 import json
 import os
 import sys
+import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
@@ -27,7 +28,7 @@ except ImportError:
 from src.appraisal import Appraisal, Confidence, Question, QuestionKind, StandingRule
 from src.appraiser.images import assert_appraisal_grade, image_mime_type, read_local_image
 from src.appraiser.containers import CONTAINER_TYPES, NormalizedBox, crop_to_container
-from src.appraiser.routing import TRIAGE_MODEL, APPRAISAL_MODEL, CURATOR_MODEL
+from src.appraiser.routing import TRIAGE_MODEL, APPRAISAL_MODEL
 from src.evidence.telemetry import UsageTelemetry
 from src.appraiser.pricing import (
     PRICE_SCHEMA, PRICING_SYSTEM, build_pricing_prompt,
@@ -122,7 +123,7 @@ class AppraisalEngine:
         if not cache_path or force_refresh:
             return False
         p = Path(cache_path)
-        if not p.exists():
+        if not p.is_file():
             return False
         try:
             cached = json.loads(p.read_text())
@@ -131,10 +132,16 @@ class AppraisalEngine:
         if not isinstance(cached, list) or not cached:
             return False
         if required_ids:
-            have = {r.get("lot_id") or r.get("photo_id") for r in cached
-                    if isinstance(r, dict)}
-            if required_ids - have:
+            by_id = {
+                (r.get("lot_id") or r.get("photo_id")): r
+                for r in cached if isinstance(r, dict)
+            }
+            if required_ids - set(by_id):
                 return False
+            if any(by_id[rid].get("error") for rid in required_ids):
+                return False
+        elif any(isinstance(r, dict) and r.get("error") for r in cached):
+            return False
         if required_fields:
             for row in cached:
                 if not isinstance(row, dict):
@@ -392,25 +399,31 @@ class AppraisalEngine:
                 last_err = e
         raise RuntimeError(f"Container decomposition failed for lot {lot_id}: {last_err}")
 
-    def write_curator_voice(self, prompt: str, system: str = "") -> str:
-        """
-        Prose for the Gate console's pitch banner, written by Gemma.
-
-        Free text on purpose — this is the one call in the system with no
-        response schema, because it is the one call whose output is not a
-        decision. Anything it says is checked against the sheet's own figures
-        before it reaches the owner; see src/gate/pitch.py.
-        """
-        if not self.client:
-            raise RuntimeError("Vertex AI client is not available.")
-
-        cfg = types.GenerateContentConfig(temperature=0.4, max_output_tokens=300)
-        if system:
-            cfg.system_instruction = system
-        resp = self._generate(
-            stage="curator", model=CURATOR_MODEL, contents=[prompt], config=cfg,
-        )
-        return (resp.text or "").strip()
+    def _generate_with_retry(
+        self,
+        *,
+        stage: str,
+        models: list[str],
+        contents: Any,
+        config: Any,
+        backoff_seconds: float = 0.25,
+    ) -> Any:
+        last_err: Exception | None = None
+        for retry_index, model in enumerate(models):
+            try:
+                return self._generate(
+                    stage=stage,
+                    model=model,
+                    contents=contents,
+                    config=config,
+                    retry_index=retry_index,
+                    fallback=model != self.appraisal_model,
+                )
+            except Exception as exc:
+                last_err = exc
+                if retry_index + 1 < len(models) and backoff_seconds > 0:
+                    time.sleep(backoff_seconds * (2 ** retry_index))
+        raise RuntimeError(f"Grounded {stage} failed: {last_err}") from last_err
 
     def grounded_search(self, identification: str, category: str = "") -> dict | None:
         """
@@ -423,9 +436,14 @@ class AppraisalEngine:
         if not self.client:
             raise RuntimeError("Vertex AI client is not available.")
 
-        grounded = self._generate(
+        models_to_try = (
+            [self.appraisal_model, self.appraisal_model, "gemini-2.5-flash"]
+            if self.appraisal_model != "gemini-2.5-flash"
+            else [self.appraisal_model, self.appraisal_model]
+        )
+        grounded = self._generate_with_retry(
             stage="grounding.search",
-            model=self.appraisal_model,
+            models=models_to_try,
             contents=[build_pricing_prompt(identification, category)],
             config=types.GenerateContentConfig(
                 system_instruction=PRICING_SYSTEM,
@@ -438,9 +456,9 @@ class AppraisalEngine:
         if not prose:
             return None
 
-        extracted = self._generate(
+        extracted = self._generate_with_retry(
             stage="grounding.extract",
-            model=self.appraisal_model,
+            models=models_to_try,
             contents=["Read the completed-sale USD figures out of this research note. "
                       "Report only what it states; invent nothing.\n\n" + prose],
             config=types.GenerateContentConfig(
@@ -492,53 +510,64 @@ class AppraisalEngine:
         Batch triage across a photo drop.
         Loads from cache_path if present unless force_refresh is True.
         """
-        if self.will_use_cache(cache_path, force_refresh):
+        required = {p["photo_id"] for p in photos if p.get("photo_id")}
+        if self.will_use_cache(cache_path, force_refresh, required_ids=required):
             return json.loads(Path(cache_path).read_text())
 
-        results = []
         if not self.client:
             raise RuntimeError("Vertex AI client not available and no valid cache found.")
 
         total = len(photos)
         completed = 0
+        previous_summaries: list[str | None] = []
+        last_caption: str | None = None
+        for item in photos:
+            caption = str(item.get("caption") or "")
+            previous_summaries.append(last_caption if not caption.strip() else None)
+            if caption.strip():
+                last_caption = caption.strip()
 
-        # Execute sequentially or with a worker pool
-        for idx, item in enumerate(photos):
-            photo_id = item["photo_id"]
-            caption = item.get("caption", "")
+        def _triage_one(item: dict, prev_sum: str | None) -> dict:
             img_bytes = read_local_image(item.get("local_path"))
-            prev_sum = results[-1].get("summary") if results else None
+            return self.triage_photo(
+                photo_id=item["photo_id"],
+                caption=item.get("caption", ""),
+                image_bytes=img_bytes,
+                previous_summary=prev_sum,
+            )
 
-            try:
-                res = self.triage_photo(
-                    photo_id=photo_id,
-                    caption=caption,
-                    image_bytes=img_bytes,
-                    previous_summary=prev_sum,
-                )
-            except Exception as e:
-                res = {
-                    "photo_id": photo_id,
-                    "is_lot": True,
-                    "same_lot_as_previous": False,
-                    "category": "other",
-                    "summary": caption[:40] if caption else "Uncaptioned item",
-                    "fit_score": 0.20,
-                    "worth_appraising": False,
-                    "needs_decomposition": False,
-                    "error": str(e),
-                }
+        indexed: list[tuple[int, dict]] = []
+        with ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
+            future_to_meta = {
+                executor.submit(_triage_one, item, prev_sum): (idx, item)
+                for idx, (item, prev_sum) in enumerate(zip(photos, previous_summaries))
+            }
+            for future in as_completed(future_to_meta):
+                idx, item = future_to_meta[future]
+                photo_id = item["photo_id"]
+                caption = item.get("caption", "")
+                try:
+                    res = future.result()
+                except Exception as e:
+                    res = {
+                        "photo_id": photo_id,
+                        "is_lot": True,
+                        "same_lot_as_previous": False,
+                        "category": "other",
+                        "summary": caption[:40] if caption else "Uncaptioned item",
+                        "fit_score": 0.20,
+                        "worth_appraising": False,
+                        "needs_decomposition": False,
+                        "error": str(e),
+                    }
+                indexed.append((idx, res))
+                completed += 1
+                if progress_callback:
+                    progress_callback(completed, total)
 
-            results.append(res)
-            completed += 1
-            if progress_callback:
-                progress_callback(completed, total)
-
-        if cache_path:
-            p = Path(cache_path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(results, indent=2))
-
+        indexed.sort(key=lambda pair: pair[0])
+        results = [row for _, row in indexed]
+        self._write_batch_cache(cache_path, results)
         return results
 
     def run_appraisal_batch(
@@ -572,24 +601,23 @@ class AppraisalEngine:
         total = len(candidates)
         completed = 0
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_lot = {}
-            for item in candidates:
-                lot_id = item["lot_id"]
-                caption = item.get("caption", "")
-                cat_hint = item.get("category_hint")
-                img_bytes = read_local_image(item.get("local_path"))
-                kwargs = {
-                    "lot_id": lot_id,
-                    "caption": caption,
-                    "image_bytes": img_bytes,
-                    "category_hint": cat_hint,
-                    "standing_rules": standing_rules,
-                }
-                if item.get("container_decomposition"):
-                    kwargs["container_decomposition"] = item["container_decomposition"]
-                f = executor.submit(self.appraise_lot, **kwargs)
-                future_to_lot[f] = lot_id
+        def _appraise_one(item: dict) -> dict:
+            kwargs = {
+                "lot_id": item["lot_id"],
+                "caption": item.get("caption", ""),
+                "image_bytes": read_local_image(item.get("local_path")),
+                "category_hint": item.get("category_hint"),
+                "standing_rules": standing_rules,
+            }
+            if item.get("container_decomposition"):
+                kwargs["container_decomposition"] = item["container_decomposition"]
+            return self.appraise_lot(**kwargs)
+
+        with ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
+            future_to_lot = {
+                executor.submit(_appraise_one, item): item["lot_id"]
+                for item in candidates
+            }
 
             for f in as_completed(future_to_lot):
                 lot_id = future_to_lot[f]
@@ -622,12 +650,7 @@ class AppraisalEngine:
 
         # Sort results by lot_id for deterministic output
         results.sort(key=lambda r: r.get("lot_id", ""))
-
-        if cache_path:
-            p = Path(cache_path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(results, indent=2))
-
+        self._write_batch_cache(cache_path, results)
         return results
 
     def run_decomposition_batch(
@@ -651,21 +674,25 @@ class AppraisalEngine:
 
         results = []
         completed = 0
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_lot = {}
-            for item in candidates:
-                kwargs = {
-                    "lot_id": item["lot_id"],
-                    "caption": item.get("caption", ""),
-                    "image_bytes": read_local_image(item.get("local_path")),
-                    "spatial_context": item.get("spatial_context"),
-                }
-                if item.get("spatial_boundary") is not None:
-                    kwargs["spatial_boundary"] = item["spatial_boundary"]
-                if item.get("container_type"):
-                    kwargs["container_type"] = item["container_type"]
-                future = executor.submit(self.decompose_container, **kwargs)
-                future_to_lot[future] = item["lot_id"]
+
+        def _decompose_one(item: dict) -> dict:
+            kwargs = {
+                "lot_id": item["lot_id"],
+                "caption": item.get("caption", ""),
+                "image_bytes": read_local_image(item.get("local_path")),
+                "spatial_context": item.get("spatial_context"),
+            }
+            if item.get("spatial_boundary") is not None:
+                kwargs["spatial_boundary"] = item["spatial_boundary"]
+            if item.get("container_type"):
+                kwargs["container_type"] = item["container_type"]
+            return self.decompose_container(**kwargs)
+
+        with ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
+            future_to_lot = {
+                executor.submit(_decompose_one, item): item["lot_id"]
+                for item in candidates
+            }
 
             for future in as_completed(future_to_lot):
                 lot_id = future_to_lot[future]
@@ -689,10 +716,7 @@ class AppraisalEngine:
                     progress_callback(completed, len(candidates))
 
         results.sort(key=lambda r: r.get("lot_id", ""))
-        if cache_path:
-            path = Path(cache_path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(results, indent=2))
+        self._write_batch_cache(cache_path, results)
         return results
 
     def run_enrichment_appraisal_pipeline(
@@ -799,29 +823,35 @@ class AppraisalEngine:
         decomposition_done = 0
 
         def submit_appraisal(executor, candidate, decomposition=None):
-            kwargs = {
-                "lot_id": candidate["lot_id"],
-                "caption": candidate.get("caption", ""),
-                "image_bytes": read_local_image(candidate.get("local_path")),
-                "category_hint": candidate.get("category_hint"),
-                "standing_rules": standing_rules,
-            }
-            if decomposition and decomposition.get("is_container_lot"):
-                kwargs["container_decomposition"] = decomposition
-            return executor.submit(self.appraise_lot, **kwargs)
+            def _run():
+                kwargs = {
+                    "lot_id": candidate["lot_id"],
+                    "caption": candidate.get("caption", ""),
+                    "image_bytes": read_local_image(candidate.get("local_path")),
+                    "category_hint": candidate.get("category_hint"),
+                    "standing_rules": standing_rules,
+                }
+                if decomposition and decomposition.get("is_container_lot"):
+                    kwargs["container_decomposition"] = decomposition
+                return self.appraise_lot(**kwargs)
+
+            return executor.submit(_run)
 
         def submit_decomposition(executor, candidate):
-            kwargs = {
-                "lot_id": candidate["lot_id"],
-                "caption": candidate.get("caption", ""),
-                "image_bytes": read_local_image(candidate.get("local_path")),
-                "spatial_context": candidate.get("spatial_context"),
-            }
-            if candidate.get("spatial_boundary") is not None:
-                kwargs["spatial_boundary"] = candidate["spatial_boundary"]
-            if candidate.get("container_type"):
-                kwargs["container_type"] = candidate["container_type"]
-            return executor.submit(self.decompose_container, **kwargs)
+            def _run():
+                kwargs = {
+                    "lot_id": candidate["lot_id"],
+                    "caption": candidate.get("caption", ""),
+                    "image_bytes": read_local_image(candidate.get("local_path")),
+                    "spatial_context": candidate.get("spatial_context"),
+                }
+                if candidate.get("spatial_boundary") is not None:
+                    kwargs["spatial_boundary"] = candidate["spatial_boundary"]
+                if candidate.get("container_type"):
+                    kwargs["container_type"] = candidate["container_type"]
+                return self.decompose_container(**kwargs)
+
+            return executor.submit(_run)
 
         with (
             ThreadPoolExecutor(max_workers=appraisal_workers) as appraisal_executor,
@@ -921,7 +951,19 @@ class AppraisalEngine:
             return
         path = Path(cache_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(rows, indent=2))
+        payload = json.dumps(rows, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
 
     @staticmethod
     def parse_appraisal_to_domain(
@@ -929,17 +971,29 @@ class AppraisalEngine:
         category_override: Optional[str] = None,
     ) -> tuple[Appraisal, list[Question]]:
         """Convert a raw Vertex JSON appraisal response into domain dataclasses."""
-        lot_id = data.get("lot_id", "UNKNOWN")
-        category = category_override or data.get("category", "other")
-        identification = data.get("identification", "")
-        conf_str = data.get("confidence", "medium").lower()
+        if not isinstance(data, dict):
+            raise ValueError("appraisal payload must be a dict")
+        raw_lot_id = data.get("lot_id")
+        lot_id = raw_lot_id if isinstance(raw_lot_id, str) and raw_lot_id else "UNKNOWN"
+        category = category_override or data.get("category") or "other"
+        if not isinstance(category, str):
+            raise ValueError("category must be a string")
+        raw_ident = data.get("identification")
+        identification = "" if raw_ident is None else str(raw_ident)
+        raw_conf = data.get("confidence")
+        conf_str = str("medium" if raw_conf is None else raw_conf).lower()
 
         try:
             confidence = Confidence(conf_str)
         except ValueError:
             confidence = Confidence.MEDIUM
 
-        est_val = float(data.get("value_magnitude_hint") or 0.0)
+        raw_val = data.get("value_magnitude_hint")
+        if isinstance(raw_val, bool):
+            raise ValueError("value_magnitude_hint must be numeric")
+        est_val = 0.0 if raw_val is None else float(raw_val)
+        raw_penalty = data.get("condition_penalty")
+        penalty_val = 0.0 if raw_penalty is None else raw_penalty
 
         appraisal = Appraisal(
             lot_id=lot_id,
@@ -948,27 +1002,43 @@ class AppraisalEngine:
             attributes={
                 "maker": data.get("maker") or "Unknown",
                 "period": data.get("period") or "Unknown",
-                "condition_penalty": str(data.get("condition_penalty", 0.0)),
+                "condition_penalty": str(penalty_val),
             },
             confidence=confidence,
             est_value_hint=est_val,
         )
 
         questions = []
-        for q_data in data.get("questions", []):
+        raw_questions = data.get("questions")
+        if raw_questions is None:
+            raw_questions = []
+        elif not isinstance(raw_questions, list):
+            raise ValueError("questions must be a list")
+        for q_data in raw_questions:
+            if not isinstance(q_data, dict):
+                raise ValueError("question entry must be a dict")
+            raw_kind = q_data.get("kind")
             try:
-                kind = QuestionKind(q_data.get("kind", "mark").lower())
+                kind = QuestionKind(str("mark" if raw_kind is None else raw_kind).lower())
             except ValueError:
                 kind = QuestionKind.MARK
+
+            raw_gap = q_data.get("confidence_gap")
+            if isinstance(raw_gap, bool):
+                raise ValueError("confidence_gap must be numeric")
+            gap = 0.5 if raw_gap is None else float(raw_gap)
+
+            raw_prompt = q_data.get("prompt")
+            prompt = "" if raw_prompt is None else str(raw_prompt)
 
             questions.append(
                 Question(
                     kind=kind,
                     category=category,
-                    prompt=q_data.get("prompt", ""),
+                    prompt=prompt,
                     lot_ids=(lot_id,),
                     value_at_stake=est_val,
-                    confidence_gap=float(q_data.get("confidence_gap", 0.5)),
+                    confidence_gap=gap,
                     wants_photo=bool(q_data.get("wants_photo", False)),
                 )
             )

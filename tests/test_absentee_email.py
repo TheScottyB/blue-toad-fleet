@@ -134,7 +134,7 @@ class TestTheCommercialTerms:
 from src.assemble.email import compile_absentee_email
 from src.bidmath import (
     BidMechanic, CompEstimate, Confidence, Lot, allocate, clerk_directive, elect,
-    price_lot, remainder_opportunity, snap_to_increment, summarize,
+    price_lot, remainder_opportunity, summarize,
 )
 
 

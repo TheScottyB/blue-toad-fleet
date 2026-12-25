@@ -1,7 +1,7 @@
 import pytest
 from src.appraisal import (
     Appraisal, Confidence, LotRuling, Question, QuestionKind, StandingRule,
-    build_queue, group, learn, learn_rulings, DESK_ANSWERABLE,
+    build_queue, group, learn, learn_rulings,
 )
 
 

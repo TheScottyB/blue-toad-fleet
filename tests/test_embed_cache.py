@@ -88,7 +88,7 @@ def test_missing_cache_skips_cosine(tmp_path, monkeypatch):
         n["c"] += 1
         return set()
 
-    monkeypatch.setattr(embed_mod, "reshoot_edges", counted)
+    monkeypatch.setattr("src.intake.spatial.reshoot_edges", counted)
     edges = embed_mod.load_reshoot_edges(
         tmp_path / "nope.json", {2: "BT-002"}, {"BT-002": 2},
     )
@@ -107,7 +107,7 @@ def test_request_path_never_computes_unreviewed_edges(tmp_path, monkeypatch):
         n["c"] += 1
         return set()
 
-    monkeypatch.setattr(embed_mod, "reshoot_edges", counted)
+    monkeypatch.setattr("src.intake.spatial.reshoot_edges", counted)
     photo_by_seq = {2: "BT-002", 181: "BT-181"}
     sequences = {"BT-002": 2, "BT-181": 181}
     assert embed_mod.load_reshoot_edges(p, photo_by_seq, sequences) == set()
@@ -216,7 +216,7 @@ def test_sidecar_skips_all_pairs_cosine(tmp_path, monkeypatch):
         n["c"] += 1
         return set()
 
-    monkeypatch.setattr(embed_mod, "reshoot_edges", counted)
+    monkeypatch.setattr("src.intake.spatial.reshoot_edges", counted)
     embed_mod.load_reshoot_edges(
         cache,
         {2: "BT-002", 181: "BT-181"},

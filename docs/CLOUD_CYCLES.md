@@ -4,7 +4,9 @@
 
 The gallery cacher wrote `manifest.json` and full-size photographs to a local
 `data/...` directory. A person ran `scripts/run_vertex_pipeline.py` from that
-machine. Its JSON caches, spreadsheet, and email draft stayed on that disk.
+machine (pipeline orchestration now lives in `src/pipeline/`, with
+`scripts/run_vertex_pipeline.py` retained as a thin CLI wrapper). Its JSON caches,
+spreadsheet, and email draft stayed on that disk.
 `gcloud run deploy --source .` then copied selected repository data into the
 container image, and the Cloud Run service rendered those baked files.
 
@@ -51,7 +53,10 @@ samples, uploads the derived files, and writes `ACTIVE.json` only after success.
 failures remain in `status/status.json`; a failed cycle never becomes active.
 Derived objects are content-addressed. Consumers discover them only through the
 sealed artifact manifest named by `ACTIVE.json`, so a partial upload cannot look
-like a published cycle.
+like a published cycle. When `ACTIVE.json` is present and readable, `src/server.py`
+(`_load_published_cycle_bundle()`) loads the active published cloud cycle across
+`/`, `/walk`, and `/api/*`, falling back cleanly to the Aug-22 fixture when no
+cloud cycle is active or if a manifest/blob is unreadable.
 
 Historic August 22 reference comps and operator overrides are explicitly empty
 for new cloud cycles. A new sale cannot inherit a price or decision merely

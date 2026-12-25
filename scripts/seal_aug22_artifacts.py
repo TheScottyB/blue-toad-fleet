@@ -38,7 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.run_vertex_pipeline import (
+from src.pipeline import (
     email_artifact_path, pipeline_state_path, sheet_artifact_path,
 )
 from src.cycles.model import CycleRequest
@@ -53,9 +53,9 @@ def aug22_output_artifacts() -> tuple[Path, ...]:
     Paths come from the owner module's canonical path helpers, never restated
     as literals (the artifact-ownership referee enforces a single writer per
     protected path, and a reader restating the literal is indistinguishable
-    from a second writer to that scan). submission_facts.json is deliberately
-    NOT sealed: it derives from the sealed state and records the seal itself,
-    so including it would be circular and stale on the next facts regen.
+    from a second writer to that scan). `artifact_manifest.json` seals only the
+    cycle output artifacts so downstream readers and servers have one immutable
+    manifest.
     """
     data_path = AUG22_DATA_DIR
     output_path = data_path.parent
@@ -77,7 +77,7 @@ def seal_cycle_outputs(
     """Publish output_dir through the real publisher; export the sealed manifest.
 
     Returns the sealed manifest's path inside the store. export_to receives a
-    byte-identical copy (asserted) for declaration under video_manifest.json.
+    byte-identical copy (asserted) at the canonical export path.
     """
     repo = CycleRepository(LocalObjectStore(str(store_root)))
     raw_manifest = Path(gallery_manifest).read_bytes()

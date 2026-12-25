@@ -1,5 +1,4 @@
 # tests/core/test_puzzle.py
-from src.blue_toad.processing.constraints import seed_clusters
 from src.blue_toad.processing.models import PhotoPiece
 from src.blue_toad.processing.puzzle import identities_mixed, puzzle_loop
 

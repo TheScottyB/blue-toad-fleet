@@ -183,6 +183,9 @@ class UsageTelemetry:
         elif len(costs) == len(calls):
             measured_cost = round(sum(costs), 8)
             cost_status = "measured"
+        elif costs:
+            measured_cost = round(sum(costs), 8)
+            cost_status = "partial"
         else:
             measured_cost = None
             cost_status = "unavailable"

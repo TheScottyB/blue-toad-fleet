@@ -151,7 +151,7 @@ def test_cycle_request_requires_execution_metadata():
 
 
 def test_generic_cycle_questions_cannot_name_historic_lots():
-    from scripts.run_vertex_pipeline import validate_cycle_questions
+    from src.pipeline import validate_cycle_questions
     from src.appraisal import Question, QuestionKind
 
     question = Question(
@@ -180,7 +180,7 @@ def test_worker_processes_cloud_copy_and_publishes_outputs(
     monkeypatch, staged, tmp_path,
 ):
     from src.cycles import worker
-    from scripts import run_vertex_pipeline
+    from src.pipeline import runner as pipeline_runner
 
     repo, request, _, objects = staged
     monkeypatch.setenv("BTF_CYCLE_LOCAL_ROOT", str(objects.root))
@@ -226,7 +226,7 @@ def test_worker_processes_cloud_copy_and_publishes_outputs(
         (output / "bid_sheet.xlsx").write_bytes(b"workbook")
         (output / "absentee_bid_email.txt").write_text("draft")
 
-    monkeypatch.setattr(run_vertex_pipeline, "run_pipeline", fake_pipeline)
+    monkeypatch.setattr(pipeline_runner, "run_pipeline", fake_pipeline)
     assert worker.run_cycle() == 0
     assert observed == {
         "image_exists": True,
@@ -259,7 +259,7 @@ def test_worker_does_not_activate_caption_fallback_and_allows_retry(
     monkeypatch, staged,
 ):
     from src.cycles import worker
-    from scripts import run_vertex_pipeline
+    from src.pipeline import runner as pipeline_runner
 
     repo, request, _, objects = staged
     assert repo.claim_launch(request) is True
@@ -273,7 +273,7 @@ def test_worker_does_not_activate_caption_fallback_and_allows_retry(
             '[{"photo_id":"9001","error":"quota"},'
             '{"photo_id":"9002","model_used":"gemini-test"}]')
 
-    monkeypatch.setattr(run_vertex_pipeline, "run_pipeline", failed_vertex)
+    monkeypatch.setattr(pipeline_runner, "run_pipeline", failed_vertex)
     with pytest.raises(RuntimeError, match="failed for 1 of 2 photos"):
         worker.run_cycle()
     assert repo.read_status(request).state == "failed"
@@ -420,3 +420,217 @@ def test_gcs_adapter_uses_generation_precondition_for_creation():
     store.put_bytes("safe/name", b"x", content_type="text/plain", if_absent=True)
     assert client.the_bucket.the_blob.kwargs["if_generation_match"] == 0
     assert client.the_bucket.the_blob.kwargs["checksum"] == "auto"
+
+
+def test_worker_run_cycle_requires_repository_and_ready_marker(monkeypatch, tmp_path):
+    from src.cycles import worker
+
+    monkeypatch.delenv("BTF_CYCLE_BUCKET", raising=False)
+    monkeypatch.delenv("BTF_CYCLE_LOCAL_ROOT", raising=False)
+    with pytest.raises(RuntimeError, match="BTF_CYCLE_BUCKET or BTF_CYCLE_LOCAL_ROOT"):
+        worker.run_cycle()
+
+    objects = LocalObjectStore(tmp_path / "objects")
+    repo = CycleRepository(objects)
+    request = cycle_request()
+    repo.stage_directory(request, gallery(tmp_path), ready=False)
+    monkeypatch.setenv("BTF_CYCLE_LOCAL_ROOT", str(objects.root))
+    monkeypatch.setenv("BTF_CYCLE_ID", request.cycle_id)
+    monkeypatch.setenv("BTF_SHOP_ID", request.shop_id)
+    with pytest.raises(RuntimeError, match="no READY marker"):
+        worker.run_cycle()
+
+
+def test_worker_run_cycle_published_is_noop_and_does_not_reexecute(monkeypatch, staged):
+    from src.cycles import worker
+    from src.cycles.model import CycleStatus
+    from src.pipeline import runner as pipeline_runner
+
+    repo, request, _, objects = staged
+    repo.write_status(CycleStatus.make(request, "running", "Started"))
+    repo.write_status(CycleStatus.make(request, "validated", "Validated"))
+    repo.write_status(CycleStatus.make(
+        request, "published", "Already published", artifacts=["manifest.json"],
+    ))
+    monkeypatch.setenv("BTF_CYCLE_LOCAL_ROOT", str(objects.root))
+    monkeypatch.setenv("BTF_CYCLE_ID", request.cycle_id)
+    monkeypatch.setenv("BTF_SHOP_ID", request.shop_id)
+
+    def must_not_run(**_kwargs):
+        raise AssertionError("run_pipeline must not execute for already-published cycles")
+
+    monkeypatch.setattr(pipeline_runner, "run_pipeline", must_not_run)
+    assert worker.run_cycle() == 0
+    assert repo.read_status(request).state == "published"
+
+
+def test_worker_load_standing_rules_fails_closed_when_firestore_unavailable(monkeypatch):
+    from src import memory
+    from src.cycles import worker
+    from src.memory.store import InMemoryRuleStore, seed_rules
+
+    monkeypatch.setenv("BTF_MEMORY_BACKEND", "firestore")
+    monkeypatch.setattr(memory, "open_rule_store", lambda: InMemoryRuleStore())
+    with pytest.raises(RuntimeError, match="Firestore standing-rule memory is unavailable"):
+        worker._load_standing_rules("richmond-general")
+
+    monkeypatch.delenv("BTF_MEMORY_BACKEND", raising=False)
+    monkeypatch.setattr(memory, "open_rule_store", lambda: InMemoryRuleStore(seed=seed_rules()))
+    rules = worker._load_standing_rules("richmond-general")
+    assert isinstance(rules, tuple)
+    assert len(rules) == len(seed_rules())
+
+
+@pytest.mark.parametrize("payload", [
+    b"{corrupt-active-json",
+    b"\xff\xfe\x00",
+    b"[]",
+    b"null",
+    b"{}",
+    b'{"cycle_id": 123}',
+    b'{"cycle_id": true}',
+    b'{"cycle_id": ""}',
+])
+def test_current_cycle_returns_404_on_corrupt_or_malformed_active_json(
+    monkeypatch, staged, payload,
+):
+    from src import server
+
+    repo, request, _, objects = staged
+    objects.put_bytes(
+        repo.active_name(request.shop_id), payload, content_type="application/json",
+    )
+    monkeypatch.setattr(server, "CYCLES", repo)
+    monkeypatch.setattr(server, "_PUBLISHED_CYCLE_CACHE", {})
+    client = TestClient(server.app)
+
+    resp = client.get("/api/cycles/current")
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "no completed cycle"
+
+
+@pytest.mark.parametrize("target,payload", [
+    ("request", b"{corrupt-request"),
+    ("request", b"\xff\xfe"),
+    ("request", b"[]"),
+    ("request", b"null"),
+    ("request", b"{}"),
+    ("request", b'{"cycle_id": 123}'),
+    ("request", b'{"cycle_id": "2026-09-05", "listing_id": "12345", "budget_cap": null}'),
+    ("status", None),
+    ("status", b"{corrupt-status"),
+    ("status", b"\x80\x81"),
+    ("status", b"null"),
+    ("status", b"[]"),
+    ("status", b"{}"),
+    (
+        "status",
+        json.dumps({
+            "state": "bogus",
+            "cycle_id": "2026-09-05",
+            "shop_id": "richmond-general",
+            "updated_at": "2026-09-05T00:00:00Z",
+        }).encode(),
+    ),
+    (
+        "status",
+        json.dumps({
+            "state": "staged",
+            "cycle_id": "2026-09-05",
+            "shop_id": "richmond-general",
+            "updated_at": "2026-09-05T00:00:00Z",
+            "artifacts": 123,
+        }).encode(),
+    ),
+])
+def test_cycle_endpoints_return_404_on_corrupt_request_or_status_json(
+    monkeypatch, staged, target, payload,
+):
+    from src import server
+
+    repo, request, _, objects = staged
+    repo.put_json(repo.active_name(request.shop_id), {"cycle_id": request.cycle_id})
+    if target == "request":
+        objects.put_bytes(
+            repo.request_name(request), payload, content_type="application/json",
+        )
+    elif payload is None:
+        objects.delete(repo.status_name(request))
+    else:
+        objects.put_bytes(
+            repo.status_name(request), payload, content_type="application/json",
+        )
+
+    monkeypatch.setattr(server, "CYCLES", repo)
+    monkeypatch.setattr(server, "_PUBLISHED_CYCLE_CACHE", {})
+    client = TestClient(server.app)
+
+    assert client.get("/api/cycles/current").status_code == 404
+    assert client.get(f"/api/cycles/{request.cycle_id}").status_code == 404
+
+
+def test_cycle_status_rejects_unsafe_cycle_id_with_404(monkeypatch, staged):
+    from src import server
+
+    repo, _, _, _ = staged
+    monkeypatch.setattr(server, "CYCLES", repo)
+    monkeypatch.setattr(server, "_PUBLISHED_CYCLE_CACHE", {})
+    client = TestClient(server.app)
+
+    assert client.get("/api/cycles/INVALID_ID!").status_code == 404
+
+
+def test_cycle_endpoints_do_not_mask_oserror_as_404(monkeypatch, staged):
+    from src import server
+
+    repo, request, _, _ = staged
+
+    def fail_get_json(_name: str):
+        raise ConnectionError("simulated GCS transport failure")
+
+    monkeypatch.setattr(repo, "get_json", fail_get_json)
+    monkeypatch.setattr(server, "CYCLES", repo)
+    monkeypatch.setattr(server, "_PUBLISHED_CYCLE_CACHE", {})
+
+    client = TestClient(server.app, raise_server_exceptions=False)
+    assert client.get("/api/cycles/current").status_code == 500
+    assert client.get(f"/api/cycles/{request.cycle_id}").status_code == 500
+
+
+def test_start_cycle_and_storage_event_handle_corrupt_metadata_without_500(
+    monkeypatch, tmp_path,
+):
+    from src import server
+
+    objects = LocalObjectStore(tmp_path / "objects")
+    repo = CycleRepository(objects)
+    request = cycle_request()
+    repo.stage_directory(request, gallery(tmp_path), ready=False)
+    monkeypatch.setattr(server, "CYCLES", repo)
+    monkeypatch.setattr(server, "CYCLE_JOBS", Launcher())
+    monkeypatch.setattr(server, "_PUBLISHED_CYCLE_CACHE", {})
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.delenv("OPERATOR_TOKEN", raising=False)
+    monkeypatch.setenv("BTF_CYCLE_BUCKET", "test-cycle-bucket")
+    client = TestClient(server.app)
+
+    # Corrupt input/manifest.json on mark_ready -> 409 (not 500)
+    objects.put_bytes(
+        f"{request.prefix}/input/manifest.json",
+        b"[]",
+        content_type="application/json",
+    )
+    resp_start = client.post("/api/cycles/start", json={"cycle_id": request.cycle_id})
+    assert resp_start.status_code == 409
+
+    # Corrupt control/request.json on start_cycle & storage_event -> 404 (not 500)
+    objects.put_bytes(
+        repo.request_name(request),
+        b"{}",
+        content_type="application/json",
+    )
+    assert client.post("/api/cycles/start", json={"cycle_id": request.cycle_id}).status_code == 404
+    assert client.post("/api/events/storage", json={"data": {
+        "bucket": "test-cycle-bucket",
+        "name": repo.ready_name(request),
+    }}).status_code == 404

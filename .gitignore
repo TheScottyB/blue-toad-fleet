@@ -4,6 +4,7 @@ __pycache__/
 .env
 .venv/
 demo/out/
+media/
 data/**/images/*
 # July 11 is the frozen A/B input (ad-hoc BidSheet vs a later current-pipeline
 # run on the same pics). AuctionZip HTML is already 403; keep the 452 _fl files

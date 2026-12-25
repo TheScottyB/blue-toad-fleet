@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.cdp_capture import (
+from src.comps.cdp import (
     CaptureRejected, atomic_publish_png, validate_capture_landing,
 )
 

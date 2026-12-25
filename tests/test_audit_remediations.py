@@ -30,7 +30,6 @@ from src.bidmath import (
     CompEstimate,
     Confidence,
     Lot,
-    Priority,
     allocate,
     elect,
     mechanic_from_ruling,
@@ -39,7 +38,6 @@ from src.bidmath import (
     snap_to_increment,
 )
 from src.comps import ChallengePage, SuspectEmpty, parse_active_response
-from src.comps import live as comps_live
 from src.comps.live import ResearchSession as RealResearchSession
 from src.cycles.model import CycleRequest
 from src.cycles.storage import CycleNotFound, CycleRepository, LocalObjectStore

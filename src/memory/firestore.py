@@ -106,6 +106,17 @@ class FirestoreRuleStore:
         rows.sort(key=lambda e: e.get("revision", 0))
         return rows
 
+    def rule_revision(self, shop_id: str, rule_id: str) -> int:
+        if shop_id != self._shop_id:
+            return 0
+        snap = self._rules.document(rule_id).get()
+        if not snap.exists:
+            return 0
+        data = snap.to_dict() or {}
+        if data.get("shop_id") not in (None, shop_id):
+            return 0
+        return int(data.get("revision") or 0)
+
     def active_rulings(self, shop_id: str, cycle_id: str) -> list[LotRuling]:
         if shop_id != self._shop_id:
             return []
@@ -163,6 +174,17 @@ class FirestoreRuleStore:
             rows.append(data)
         rows.sort(key=lambda event: event.get("revision", 0))
         return rows
+
+    def ruling_revision(self, shop_id: str, ruling_id: str) -> int:
+        if shop_id != self._shop_id:
+            return 0
+        snap = self._rulings.document(ruling_id).get()
+        if not snap.exists:
+            return 0
+        data = snap.to_dict() or {}
+        if data.get("shop_id") not in (None, shop_id):
+            return 0
+        return int(data.get("revision") or 0)
 
     def desk_state(self, shop_id: str, cycle_id: str) -> DeskStateRecord:
         if shop_id != self._shop_id:

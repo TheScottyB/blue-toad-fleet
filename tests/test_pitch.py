@@ -14,7 +14,7 @@ import pytest
 
 from src.bidmath import Decision, Priority
 from src.gate.pitch import (
-    build_pitch, invented_amounts, PitchFacts,
+    build_pitch, invented_amounts,
 )
 
 
@@ -93,53 +93,3 @@ class TestTheMoneyGuard:
 
     def test_percentages_are_not_mistaken_for_money(self):
         assert invented_amounts("a 38% margin target", {100.0}) == []
-
-
-class TestTheCuratorVoice:
-    """
-    Gemma writes the prose. Everything it is allowed to know arrives in the
-    prompt, and anything it invents is thrown away rather than shown.
-    """
-
-    def test_the_prompt_carries_the_lots_and_never_the_comps(self):
-        from src.gate.pitch import build_curator_prompt
-        facts = build_pitch([dec("BT-001", 100.0, category="vintage cards")],
-                            {"BT-001": "Topps run 1956-1962"})
-        prompt = build_curator_prompt(facts)
-        assert "BT-001" in prompt and "Topps run 1956-1962" in prompt
-        for banned in ("comp", "low_mid", "resale", "margin"):
-            assert banned not in prompt.lower(), f"the writer must not see {banned}"
-
-    def test_the_prompt_states_every_figure_it_may_use(self):
-        from src.gate.pitch import build_curator_prompt
-        facts = build_pitch([dec("BT-001", 100.0)], {})
-        prompt = build_curator_prompt(facts)
-        assert "100" in prompt and "115" in prompt
-
-    def test_invented_money_falls_back_to_the_deterministic_line(self):
-        from src.gate.pitch import curator_voice
-        facts = build_pitch([dec("BT-001", 100.0)], {})
-        out = curator_voice(facts, writer=lambda _p: "Easily worth $900 at retail.")
-        assert "$900" not in out
-        assert "BT-001" in out, "the fallback must still name the lots"
-
-    def test_clean_prose_is_passed_through(self):
-        from src.gate.pitch import curator_voice
-        facts = build_pitch([dec("BT-001", 100.0)], {})
-        out = curator_voice(facts, writer=lambda _p: "Hold BT-001 at $100; the rest can ride.")
-        assert out == "Hold BT-001 at $100; the rest can ride."
-
-    def test_a_writer_that_fails_falls_back_rather_than_breaking_the_console(self):
-        from src.gate.pitch import curator_voice
-        def boom(_p):
-            raise RuntimeError("model unavailable")
-        facts = build_pitch([dec("BT-001", 100.0)], {})
-        out = curator_voice(facts, writer=boom)
-        assert "BT-001" in out
-
-    def test_an_empty_sheet_says_so_without_calling_the_model(self):
-        from src.gate.pitch import curator_voice
-        called = []
-        out = curator_voice(build_pitch([], {}), writer=lambda p: called.append(p) or "x")
-        assert called == []
-        assert out

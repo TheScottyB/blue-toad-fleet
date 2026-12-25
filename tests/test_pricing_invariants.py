@@ -22,7 +22,6 @@ demanding a specific verdict.
 """
 
 import re
-from pathlib import Path
 
 import pytest
 from hypothesis import assume, given, settings
@@ -31,7 +30,7 @@ from hypothesis import strategies as st
 from scripts.run_vertex_pipeline import OPERATOR_APPROVED, apply_operator_cap
 from src.bidmath import (
     ABSENTEE_FEE, BASE_BID_FRACTION_HIGH, BASE_BID_FRACTION_LOW, BID_INCREMENT,
-    DEFAULT_TAX_RATE, HOUSE_MINIMUM_BID, MAX_PLAUSIBLE_UNITS, WI_SALES_TAX_RATE,
+    DEFAULT_TAX_RATE, MAX_PLAUSIBLE_UNITS, WI_SALES_TAX_RATE,
     BidMechanic, CompEstimate, Confidence, Decision, Lot, Priority,
     all_in_cost, allocate, bid_fraction_for, clerk_directive, elect,
     mechanic_from_ruling, price_lot, remainder_opportunity, snap_to_increment,
@@ -76,9 +75,9 @@ class TestAllInIsAlwaysTheStatedFormula:
         error, and it would let the allocator fit lots it cannot afford."""
         assert all_in_cost(hammer, tax) >= hammer
 
-    @given(a=money, b=money, tax=rate)
-    def test_is_monotonic_in_the_hammer(self, a, b, tax):
-        assume(a < b)
+    @given(a=money, delta=money, tax=rate)
+    def test_is_monotonic_in_the_hammer(self, a, delta, tax):
+        b = round(a + delta, 2)
         assert all_in_cost(a, tax) <= all_in_cost(b, tax)
 
     @given(hammer=money)
@@ -348,40 +347,60 @@ class TestBuyersChoiceProperties:
         assert elect(lot(mechanic=BidMechanic.CHOICE, unit_count=n),
                      k).units_wanted == k
 
-    @given(n=st.integers(min_value=2, max_value=MAX_PLAUSIBLE_UNITS),
-           k=st.integers(min_value=-10, max_value=200))
-    def test_an_impossible_election_is_refused_not_silently_fixed(self, n, k):
-        assume(not 1 <= k <= n)
+    @given(data=st.integers(min_value=2, max_value=MAX_PLAUSIBLE_UNITS).flatmap(
+        lambda n: st.tuples(
+            st.just(n),
+            st.one_of(
+                st.integers(min_value=-10, max_value=0),
+                st.integers(min_value=n + 1, max_value=200),
+            ),
+        )))
+    def test_an_impossible_election_is_refused_not_silently_fixed(self, data):
+        n, k = data
         with pytest.raises(ValueError):
             elect(lot(mechanic=BidMechanic.CHOICE, unit_count=n), k)
 
     @given(data=st.integers(min_value=2, max_value=20).flatmap(
-        lambda n: st.tuples(st.just(n), st.integers(min_value=1, max_value=n - 1))))
+        lambda n: st.tuples(st.just(n), st.integers(min_value=1, max_value=n - 1))),
+        unit_low=st.floats(min_value=20.0, max_value=500.0, allow_nan=False,
+                           allow_infinity=False))
     @settings(deadline=None)
-    def test_a_remainder_never_costs_more_per_unit_than_the_lot_itself(self, data):
+    def test_a_remainder_never_costs_more_per_unit_than_the_lot_itself(self, data, unit_low):
         n, k = data
-        d = price_lot(elect(lot(mechanic=BidMechanic.CHOICE, unit_count=n), k))
-        assume(d.max_bid is not None)
+        d = price_lot(elect(lot(
+            mechanic=BidMechanic.CHOICE, unit_count=n,
+            comp=comp(low=unit_low * n, high=unit_low * 1.4 * n),
+        ), k))
+        assert d.max_bid is not None
         r = remainder_opportunity(d)
-        if r is not None:
-            assert r.max_bid <= d.max_bid
-            assert r.unit_count == n - k
-            assert r.speculative is True
+        assert r is not None
+        assert r.max_bid <= d.max_bid
+        assert r.unit_count == n - k
+        assert r.speculative is True
 
     @given(n=st.integers(min_value=2, max_value=20))
     def test_taking_everything_leaves_no_remainder(self, n):
-        d = price_lot(elect(lot(mechanic=BidMechanic.CHOICE, unit_count=n), n))
+        d = price_lot(elect(lot(
+            mechanic=BidMechanic.CHOICE, unit_count=n,
+            comp=comp(low=50.0 * n, high=70.0 * n),
+        ), n))
+        assert d.max_bid is not None
         assert remainder_opportunity(d) is None
 
     @given(data=st.integers(min_value=2, max_value=20).flatmap(
-        lambda n: st.tuples(st.just(n), st.integers(min_value=1, max_value=n - 1))))
+        lambda n: st.tuples(st.just(n), st.integers(min_value=1, max_value=n - 1))),
+        unit_low=st.floats(min_value=20.0, max_value=500.0, allow_nan=False,
+                           allow_infinity=False))
     @settings(deadline=None)
-    def test_a_speculative_remainder_is_never_auto_sent(self, data):
+    def test_a_speculative_remainder_is_never_auto_sent(self, data, unit_low):
         n, k = data
-        d = price_lot(elect(lot(mechanic=BidMechanic.CHOICE, unit_count=n), k))
-        assume(d.max_bid is not None)
+        d = price_lot(elect(lot(
+            mechanic=BidMechanic.CHOICE, unit_count=n,
+            comp=comp(low=unit_low * n, high=unit_low * 1.4 * n),
+        ), k))
+        assert d.max_bid is not None
         r = remainder_opportunity(d)
-        assume(r is not None)
+        assert r is not None
         out = allocate([r], budget_cap=1e9, auto_send_threshold=1e9)
         assert out[0].auto_send is False
 
@@ -410,10 +429,16 @@ class TestTheRulingParserIsOneSided:
     def test_a_denial_never_establishes_the_thing_denied(self, prefix, body):
         assert mechanic_from_ruling(prefix + body)[0] is BidMechanic.UNKNOWN
 
-    @given(amount=st.integers(min_value=1, max_value=999),
-           n=st.integers(min_value=2, max_value=9))
-    def test_a_dollar_figure_is_never_read_as_the_unit_count(self, amount, n):
-        assume(amount != n)
+    @given(data=st.integers(min_value=2, max_value=9).flatmap(
+        lambda n: st.tuples(
+            st.one_of(
+                st.integers(min_value=1, max_value=n - 1),
+                st.integers(min_value=n + 1, max_value=999),
+            ),
+            st.just(n),
+        )))
+    def test_a_dollar_figure_is_never_read_as_the_unit_count(self, data):
+        amount, n = data
         mech, got, _ = mechanic_from_ruling(f"MAX ${amount}.00 PER TRAY x {n} TRAYS")
         assert mech is BidMechanic.UNKNOWN or got == n
 
@@ -475,10 +500,10 @@ class TestOpeningBid:
         from src.bidmath import opening_bid
         assert opening_bid(hammer) >= BID_INCREMENT
 
-    @given(a=money, b=money)
-    def test_is_monotonic(self, a, b):
+    @given(a=money, delta=money)
+    def test_is_monotonic(self, a, delta):
         from src.bidmath import opening_bid
-        assume(a < b)
+        b = round(a + delta, 2)
         assert opening_bid(a) <= opening_bid(b)
 
     def test_reproduces_what_the_scripts_computed_by_hand(self):

@@ -168,7 +168,6 @@ class TestAllocate:
 
 
 def test_allocate_does_not_spend_skip_leftovers():
-    from src.bidmath import Decision, Priority, allocate, all_in_cost
     skip = Decision(
         lot_id="S", category="c", priority=Priority.SKIP,
         max_bid=50.0, all_in=all_in_cost(50.0), bid_fraction=0.375,
@@ -263,7 +262,6 @@ class TestOperatorKeptSeatsFirst:
     Topps lot the owner explicitly kept."""
 
     def _decision(self, lot_id, all_in, kept=False):
-        from src.bidmath import BidMechanic, Decision, Priority
         return Decision(
             lot_id=lot_id, category="test", priority=Priority.A,
             max_bid=round(all_in / 1.15, 2), all_in=all_in,

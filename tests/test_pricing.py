@@ -15,10 +15,9 @@ citations come from grounding_metadata, which the model does not author.
 
 from threading import Event
 
-import pytest
 
 from src.appraiser.pricing import (
-    GroundedPrice, median_price, price_is_usable, MIN_SOLD_COMPS, MAX_SPREAD_RATIO,
+    GroundedPrice, median_price, price_is_usable, MIN_SOLD_COMPS,
 )
 
 

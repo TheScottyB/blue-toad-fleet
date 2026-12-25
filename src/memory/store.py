@@ -57,17 +57,49 @@ class StandingRuleRecord:
 
     @classmethod
     def from_dict(cls, raw: dict) -> "StandingRuleRecord":
+        if not isinstance(raw, dict):
+            raise ValueError("standing rule must be a JSON object")
+        for field_name in ("shop_id", "category", "answer", "learned_cycle"):
+            if not isinstance(raw[field_name], str) or not raw[field_name].strip():
+                raise ValueError(f"{field_name} must be a non-empty string")
+        raw_sqid = raw.get("source_question_id")
+        if raw_sqid is None:
+            source_question_id = ""
+        elif isinstance(raw_sqid, str):
+            source_question_id = raw_sqid
+        else:
+            raise ValueError("source_question_id must be a string")
+        raw_rev = raw.get("revision")
+        if raw_rev is None:
+            revision = 1
+        elif isinstance(raw_rev, bool) or not isinstance(raw_rev, int):
+            raise ValueError("revision must be an integer")
+        else:
+            revision = raw_rev
+        raw_review_after = raw.get("review_after")
+        if raw_review_after is not None and not isinstance(raw_review_after, str):
+            raise ValueError("review_after must be a string")
+        raw_actor = raw.get("actor")
+        if raw_actor is None or raw_actor == "":
+            actor = "operator"
+        elif isinstance(raw_actor, str):
+            actor = raw_actor
+        else:
+            raise ValueError("actor must be a string")
+        raw_active = raw.get("active", True)
+        if not isinstance(raw_active, bool):
+            raise ValueError("active must be a boolean")
         return cls(
             shop_id=raw["shop_id"],
             kind=raw["kind"],
             category=raw["category"],
             answer=raw["answer"],
             learned_cycle=raw["learned_cycle"],
-            source_question_id=raw.get("source_question_id") or "",
-            active=bool(raw.get("active", True)),
-            revision=int(raw.get("revision") or 1),
-            review_after=raw.get("review_after"),
-            actor=raw.get("actor") or "operator",
+            source_question_id=source_question_id,
+            active=raw_active,
+            revision=revision,
+            review_after=raw_review_after,
+            actor=actor,
         )
 
 
@@ -126,17 +158,59 @@ class LotRulingRecord:
 
     @classmethod
     def from_dict(cls, raw: dict) -> "LotRulingRecord":
+        if not isinstance(raw, dict):
+            raise ValueError("lot ruling must be a JSON object")
+        for field_name in ("shop_id", "cycle_id", "answer"):
+            if not isinstance(raw[field_name], str) or not raw[field_name].strip():
+                raise ValueError(f"{field_name} must be a non-empty string")
+        raw_lot_ids = raw.get("lot_ids")
+        if raw_lot_ids is None:
+            lot_ids: tuple[str, ...] = ()
+        elif isinstance(raw_lot_ids, (list, tuple)):
+            for item in raw_lot_ids:
+                if not isinstance(item, str):
+                    raise ValueError("lot_ids entries must be strings")
+            lot_ids = tuple(raw_lot_ids)
+        else:
+            raise ValueError("lot_ids must be a list of strings")
+        raw_sqid = raw.get("source_question_id")
+        if raw_sqid is None:
+            source_question_id = ""
+        elif isinstance(raw_sqid, str):
+            source_question_id = raw_sqid
+        else:
+            raise ValueError("source_question_id must be a string")
+        raw_cluster = raw.get("cluster_id")
+        if raw_cluster is not None and not isinstance(raw_cluster, str):
+            raise ValueError("cluster_id must be a string")
+        raw_active = raw.get("active", True)
+        if not isinstance(raw_active, bool):
+            raise ValueError("active must be a boolean")
+        raw_rev = raw.get("revision")
+        if raw_rev is None:
+            revision = 1
+        elif isinstance(raw_rev, bool) or not isinstance(raw_rev, int):
+            raise ValueError("revision must be an integer")
+        else:
+            revision = raw_rev
+        raw_actor = raw.get("actor")
+        if raw_actor is None or raw_actor == "":
+            actor = "operator"
+        elif isinstance(raw_actor, str):
+            actor = raw_actor
+        else:
+            raise ValueError("actor must be a string")
         return cls(
             shop_id=raw["shop_id"],
             cycle_id=raw["cycle_id"],
             kind=raw["kind"],
-            lot_ids=tuple(raw.get("lot_ids") or ()),
+            lot_ids=lot_ids,
             answer=raw["answer"],
-            source_question_id=raw.get("source_question_id") or "",
-            cluster_id=raw.get("cluster_id"),
-            active=bool(raw.get("active", True)),
-            revision=int(raw.get("revision") or 1),
-            actor=raw.get("actor") or "operator",
+            source_question_id=source_question_id,
+            cluster_id=raw_cluster,
+            active=raw_active,
+            revision=revision,
+            actor=actor,
         )
 
 class RuleStore(Protocol):
@@ -148,11 +222,13 @@ class RuleStore(Protocol):
         self, rule: StandingRuleRecord, expected_revision: int | None = None,
     ) -> StandingRuleRecord: ...
     def history(self, shop_id: str, rule_key: str) -> list[dict]: ...
+    def rule_revision(self, shop_id: str, rule_id: str) -> int: ...
     def active_rulings(self, shop_id: str, cycle_id: str) -> list[LotRuling]: ...
     def put_ruling(
         self, ruling: LotRulingRecord, expected_revision: int | None = None,
     ) -> LotRulingRecord: ...
     def ruling_history(self, shop_id: str, ruling_id: str) -> list[dict]: ...
+    def ruling_revision(self, shop_id: str, ruling_id: str) -> int: ...
     def desk_state(self, shop_id: str, cycle_id: str) -> "DeskStateRecord": ...
     def put_desk_state(
         self, state: "DeskStateRecord", expected_revision: int | None = None,
@@ -208,24 +284,79 @@ class DeskStateRecord:
 
     @classmethod
     def from_dict(cls, raw: dict) -> "DeskStateRecord":
+        if not isinstance(raw, dict):
+            raise ValueError("desk state must be a JSON object")
+        shop_id = raw["shop_id"]
+        cycle_id = raw["cycle_id"]
+        if not isinstance(shop_id, str) or not shop_id.strip():
+            raise ValueError("shop_id must be a non-empty string")
+        if not isinstance(cycle_id, str) or not cycle_id.strip():
+            raise ValueError("cycle_id must be a non-empty string")
+        raw_declined = raw.get("declined")
+        if raw_declined is None:
+            declined: frozenset[str] = frozenset()
+        elif isinstance(raw_declined, (list, tuple, set, frozenset)):
+            for item in raw_declined:
+                if not isinstance(item, str):
+                    raise ValueError("declined entries must be strings")
+            declined = frozenset(raw_declined)
+        else:
+            raise ValueError("declined must be a list of strings")
+
+        raw_caps = raw.get("human_caps")
+        if raw_caps is None:
+            human_caps: dict[str, float] = {}
+        elif isinstance(raw_caps, dict):
+            human_caps = {}
+            for k, v in raw_caps.items():
+                if not isinstance(k, str) or not k.strip():
+                    raise ValueError("human_caps keys must be non-empty strings")
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise ValueError("human_caps values must be finite numbers")
+                human_caps[k] = float(v)
+        else:
+            raise ValueError("human_caps must be a mapping")
+
+        def _parse_pairs(raw_pairs: object, field: str) -> frozenset[frozenset[str]]:
+            if raw_pairs is None:
+                return frozenset()
+            if not isinstance(raw_pairs, (list, tuple, set, frozenset)):
+                raise ValueError(f"{field} must be a list of pairs")
+            out = []
+            for pair in raw_pairs:
+                if not isinstance(pair, (list, tuple, set, frozenset)):
+                    raise ValueError(f"{field} entries must be pairs")
+                if len(pair) == 2:
+                    if not all(isinstance(x, str) for x in pair):
+                        raise ValueError(f"{field} pair entries must be strings")
+                    out.append(frozenset(pair))
+            return frozenset(out)
+
+        raw_rev = raw.get("revision")
+        if raw_rev is None:
+            revision = 0
+        elif isinstance(raw_rev, bool) or not isinstance(raw_rev, int):
+            raise ValueError("revision must be an integer")
+        else:
+            revision = raw_rev
+
+        raw_actor = raw.get("actor")
+        if raw_actor is None or raw_actor == "":
+            actor = "operator"
+        elif isinstance(raw_actor, str):
+            actor = raw_actor
+        else:
+            raise ValueError("actor must be a string")
+
         return cls(
-            shop_id=str(raw["shop_id"]),
-            cycle_id=str(raw["cycle_id"]),
-            declined=frozenset(raw.get("declined") or ()),
-            human_caps={
-                str(k): float(v)
-                for k, v in (raw.get("human_caps") or {}).items()
-            },
-            walk_approved=frozenset(
-                frozenset(pair) for pair in (raw.get("walk_approved") or ())
-                if isinstance(pair, (list, tuple, set, frozenset)) and len(pair) == 2
-            ),
-            walk_rejected=frozenset(
-                frozenset(pair) for pair in (raw.get("walk_rejected") or ())
-                if isinstance(pair, (list, tuple, set, frozenset)) and len(pair) == 2
-            ),
-            revision=int(raw.get("revision") or 0),
-            actor=str(raw.get("actor") or "operator"),
+            shop_id=shop_id,
+            cycle_id=cycle_id,
+            declined=declined,
+            human_caps=human_caps,
+            walk_approved=_parse_pairs(raw.get("walk_approved"), "walk_approved"),
+            walk_rejected=_parse_pairs(raw.get("walk_rejected"), "walk_rejected"),
+            revision=revision,
+            actor=actor,
         )
 
 
@@ -316,6 +447,13 @@ class InMemoryRuleStore:
             return [e for e in self._events
                     if e["shop_id"] == shop_id and e["rule_id"] == rule_key]
 
+    def rule_revision(self, shop_id: str, rule_id: str) -> int:
+        with self._lock:
+            existing = self._rules.get(rule_id)
+            if existing is None or existing.shop_id != shop_id:
+                return 0
+            return int(existing.revision)
+
     def active_rulings(self, shop_id: str, cycle_id: str) -> list[LotRuling]:
         with self._lock:
             return [
@@ -361,6 +499,13 @@ class InMemoryRuleStore:
                 event for event in self._ruling_events
                 if event["shop_id"] == shop_id and event["ruling_id"] == ruling_id
             ]
+
+    def ruling_revision(self, shop_id: str, ruling_id: str) -> int:
+        with self._lock:
+            existing = self._rulings.get(ruling_id)
+            if existing is None or existing.shop_id != shop_id:
+                return 0
+            return int(existing.revision)
 
     def desk_state(self, shop_id: str, cycle_id: str) -> DeskStateRecord:
         with self._lock:
@@ -513,6 +658,13 @@ class FileRuleStore:
             return [e for e in self._events
                     if e["shop_id"] == shop_id and e["rule_id"] == rule_key]
 
+    def rule_revision(self, shop_id: str, rule_id: str) -> int:
+        with self._lock:
+            existing = self._rules.get(rule_id)
+            if existing is None or existing.shop_id != shop_id:
+                return 0
+            return int(existing.revision)
+
     def active_rulings(self, shop_id: str, cycle_id: str) -> list[LotRuling]:
         with self._lock:
             return [
@@ -556,6 +708,13 @@ class FileRuleStore:
                 event for event in self._ruling_events
                 if event["shop_id"] == shop_id and event["ruling_id"] == ruling_id
             ]
+
+    def ruling_revision(self, shop_id: str, ruling_id: str) -> int:
+        with self._lock:
+            existing = self._rulings.get(ruling_id)
+            if existing is None or existing.shop_id != shop_id:
+                return 0
+            return int(existing.revision)
 
     def desk_state(self, shop_id: str, cycle_id: str) -> DeskStateRecord:
         with self._lock:

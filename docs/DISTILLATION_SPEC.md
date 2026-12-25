@@ -1,8 +1,18 @@
 # Blue Toad Fleet distillation specification
 
-Status: proposed after repository review on 2026-08-22. This document authorizes
-no deletion by itself. Each destructive step needs a reviewed inventory and a
-recoverable archive or release artifact first.
+Status: proposed after repository review on 2026-08-22 (partially implemented in
+M1–M3; see Implementation status below). This document authorizes no deletion by
+itself. Each destructive step needs a reviewed inventory and a recoverable
+archive or release artifact first.
+
+## Implementation status (post-M2 / M3)
+
+* **Implemented on `main`:**
+  * `src/blue_toad/processing/` (`models.py`, `constraints.py`, `image.py`, `puzzle.py`, `pipeline.py`) + `tests/core/` (`test_models.py`, `test_constraints.py`, `test_image.py`, `test_puzzle.py`, `test_pipeline.py`, `test_import_boundary.py`) implementing the pure puzzle loop and strict import boundary (`src/intake/puzzle.py` adapts over it).
+  * `src/cycles/` (`model.py`, `storage.py`, `jobs.py`, `worker.py`, `ownership.py`) implementing Cloud Storage staging, `READY.json`/`LAUNCHED.json`, the Cloud Run Job worker, content-addressed `artifact_manifest.json`, and `ACTIVE.json` serving in `src/server.py`.
+  * `src/pipeline/` (`runner.py`, `aug22.py`) extracted from `scripts/run_vertex_pipeline.py` so `src/` has zero reverse imports from `scripts/`.
+  * `src/appraiser/grounded_batch.py` (`pricing_fingerprint` / `input_sha256` per-lot caching) and removal of tracked `media/` and `artifacts/` (`2368042`; `68.2 MB` total tracked files: `53.9 MB` `data/`, `13.1 MB` `docs/`).
+* **Unbuilt / proposal-only:** `src/blue_toad/acquisition/`, `src/blue_toad/processing/{observe,match,identify,research,comp_match,value}.py`, `src/blue_toad/cli.py`, `tests/core/fixtures/`, and remaining slices (`D2` direct cloud acquisition without a local drop, `D3` full uniform multimodal observation loop replacing the triage funnel, `D4` individual `SoldComp` evidence adapter replacing summarized grounding, `D5` gold set, and `D7` Git history rewrite).
 
 ## 1. Product boundary
 
@@ -48,6 +58,8 @@ and demo media are consumers or optional extensions.
 
 ### 2.1 Repository weight is mostly artifacts and history
 
+> **Historical 2026-08-22 baseline (below); updated post-`2368042` / M2:** Working tree is `~1.0 GB` (`.git` `~629 MB`), total git-tracked files are `68.2 MB` (`data/` `53.9 MB`, `docs/` `13.1 MB`), and tracked `media/` and `artifacts/` are `0 MB` (removed in `2368042`).
+
 The working checkout is about 1.3 GB, but `src/` is under 1 MB. The large areas
 observed during review were:
 
@@ -63,6 +75,8 @@ blobs remain in Git history. History cleanup is therefore a separate, coordinate
 distillation.
 
 ### 2.2 The application is small in bytes but broad in responsibility
+
+> **Historical 2026-08-22 baseline (below); updated post-M1–M3:** `src/` is `15,701` LOC, `scripts/` is `2,862` LOC, and `tests/` is `12,589+` LOC (`1045+` passing tests with 7 opt-in network tests skipped, 0 failures). Pipeline orchestration and Aug-22 helpers now live in `src/pipeline/` (`runner.py`, `aug22.py`); `src/server.py` imports from `src.pipeline`, `scripts/run_vertex_pipeline.py` is a thin CLI wrapper, `scripts/dry_run_single_photo.py` no longer imports historic constants, and `scripts/run_aug22_cycle.py` is a retired stub returning exit code `2`.
 
 The Python code is about 7,600 lines in `src/`, 5,400 lines in `scripts/`, and
 7,000 lines in tests. The main concentration points are:
@@ -102,6 +116,8 @@ exported for debugging, but it should not be required to process a sale.
 
 ### 2.3 The current pipeline violates the puzzle invariant
 
+> **Historical 2026-08-22 baseline (below); updated post-2026-08-29 reseal:** Resealed `data/aug22_gallery_4160518/` now contains `462` triage rows, `415` appraisal rows, and `251` grounded-pricing rows (`171` with `attempt_complete=True` and `input_sha256`, `127` usable). Uniform per-photo `Observation` extraction (`D3`) remains unbuilt outside the `src/blue_toad/processing/` puzzle core.
+
 The current system triages all 462 photos, deeply appraises only 228, and attempts
 grounded pricing on only 46 stored rows. That funnel is the wrong topology for
 this product. Every source photo must produce the same kind of observation, enter
@@ -133,6 +149,8 @@ membership, and no merge/split/identity changes across the configured stability
 passes.
 
 ### 2.4 Grounded pricing fails for several independent reasons
+
+> **Historical 2026-08-22 baseline (below); updated post-2026-08-29 reseal:** Resealed `data/aug22_gallery_4160518/grounded_prices.json` now holds `251` rows (`171` with `attempt_complete=True` and `input_sha256`, `127` usable), and `src/appraiser/grounded_batch.py` implements `pricing_fingerprint` (`input_sha256`). Individual `SoldComp` evidence rows (`D4`) remain unbuilt.
 
 The stored Aug-22 evidence contains only 46 grounded-pricing rows for a 462-photo
 cycle that currently resolves to roughly 415 lot hypotheses. Of those 46, 25 are

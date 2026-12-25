@@ -2,7 +2,6 @@
 from src.blue_toad.processing.models import (
     ItemCluster,
     MatchEdge,
-    Observation,
     PhotoPiece,
     PuzzleState,
 )

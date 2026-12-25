@@ -10,8 +10,8 @@ from src.blue_toad.processing.constraints import cannot_link as _core_cannot_lin
 from src.blue_toad.processing.constraints import seed_clusters as _core_seed_clusters
 from src.blue_toad.processing.models import ItemCluster, PhotoPiece
 from src.blue_toad.processing.puzzle import (
-    GENERIC_CATEGORIES,
-    identities_mixed,
+    GENERIC_CATEGORIES as GENERIC_CATEGORIES,
+    identities_mixed as identities_mixed,
     puzzle_loop as _core_puzzle_loop,
     split_cluster as _core_split_cluster,
 )

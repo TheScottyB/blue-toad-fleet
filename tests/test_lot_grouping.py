@@ -6,10 +6,9 @@ answer, so two angles of one shelf became two independent Lots — separately
 priced, separately budgeted, and both bid. On a real absentee sheet that is a
 duplicate bid with real money behind it.
 """
-import pytest
 
 from src.intake.manifest import (
-    LotGroup, TriagedPhoto, group_into_lots, parse_drop,
+    TriagedPhoto, group_into_lots, parse_drop,
 )
 
 

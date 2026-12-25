@@ -41,6 +41,7 @@ class CycleView:
     google_cost_status: str = "no_calls"
     google_cost_usd: float | None = None
     audit_events: list = field(default_factory=list)
+    question_revisions: dict[str, int] = field(default_factory=dict)
 
 
 _CSS = """
@@ -570,26 +571,26 @@ def _map_block(v: CycleView | None = None) -> str:
 """
 
 
-def _pitch_block(pitch_text: str = "", voice: PitchVoice | None = None) -> str:
+def _pitch_block(voice: PitchVoice | None = None) -> str:
     """
     The curator's read on the sheet, in prose.
 
-    Structured PitchVoice (preferred) badges whether Gemma or the template
-    wrote it. A free-text pitch_text is the master's single-paragraph fallback.
-    Invented figures never reach here — write_pitch_voice / curator_voice
-    already discarded them.
+    Structured PitchVoice badges whether Gemma or the template wrote it.
+    Invented figures never reach here — write_pitch_voice already discarded
+    them.
     """
-    if voice is not None:
-        badge = "template fallback" if voice.fallback else "Gemma 4 · Vertex AI"
-        push = (f"<br><b>Pushback:</b> {escape(voice.pushback)}"
-                if voice.pushback else "")
-        body = (
-            f"<b>Top 3 Alpha Picks:</b> {escape(voice.alpha)}<br>"
-            f"<b>Fast Smalls:</b> {escape(voice.fast_smalls)}<br>"
-            f"<b>Wildcard / ruled out:</b> {escape(voice.wildcard)}"
-            f"{push}"
-        )
-        return f"""
+    if voice is None:
+        return ""
+    badge = "template fallback" if voice.fallback else "Gemma 4 · Vertex AI"
+    push = (f"<br><b>Pushback:</b> {escape(voice.pushback)}"
+            if voice.pushback else "")
+    body = (
+        f"<b>Top 3 Alpha Picks:</b> {escape(voice.alpha)}<br>"
+        f"<b>Fast Smalls:</b> {escape(voice.fast_smalls)}<br>"
+        f"<b>Wildcard / ruled out:</b> {escape(voice.wildcard)}"
+        f"{push}"
+    )
+    return f"""
 <div class="pitch-card">
   <div class="pitch-hd">
     Curator&rsquo;s read
@@ -598,22 +599,6 @@ def _pitch_block(pitch_text: str = "", voice: PitchVoice | None = None) -> str:
   <div style="font-size:13.5px;color:var(--ink2);line-height:1.65">{body}</div>
   <div style="font-size:11px;color:var(--ink3);margin-top:9px">
     Prose only. Lots and bids are set by the deterministic sheet; figures
-    are validated against it before display.
-  </div>
-</div>
-"""
-    if not pitch_text:
-        return ""
-    return f"""
-<div class="pitch-card">
-  <div class="pitch-hd">
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
-    Curator&rsquo;s read
-    <span class="tag" style="margin-left:auto;border-color:var(--violet);color:var(--violet)">Gemma 4 &middot; Vertex AI</span>
-  </div>
-  <div style="font-size:13.5px;color:var(--ink2);line-height:1.65">{escape(pitch_text)}</div>
-  <div style="font-size:11px;color:var(--ink3);margin-top:9px">
-    Prose only. Lots and bids are set by the deterministic sheet above; figures
     are validated against it before display.
   </div>
 </div>
@@ -658,8 +643,9 @@ def _question_block(v: CycleView) -> str:
         lots = ", ".join(question.lot_ids[:6])
         more = f" +{len(question.lot_ids) - 6}" if len(question.lot_ids) > 6 else ""
         qid = make_question_id(v.cycle_id, question)
+        revision = int(v.question_revisions.get(qid, 0))
         out.append(
-            f'<div class="q" data-question-id="{escape(qid)}" data-revision="0">'
+            f'<div class="q" data-question-id="{escape(qid)}" data-revision="{revision}">'
             f'<div class="top"><span class="n">{i}</span>'
             f'<span class="txt">{escape(question.prompt)}</span>{photo}</div>'
             f'<div class="meta">{escape(question.kind.value)} &middot; '
@@ -932,7 +918,7 @@ def _sheet_block(v: CycleView) -> str:
     return "\n".join(out)
 
 
-def render_console(v: CycleView, pitch_text: str = "") -> str:
+def render_console(v: CycleView) -> str:
     s = v.summary
     pending_deep_comps = sum(d.needs_deep_comps for d in v.decisions)
     of_total = f" of {v.lots_total}" if v.lots_total else ""
@@ -982,7 +968,7 @@ def render_console(v: CycleView, pitch_text: str = "") -> str:
 {_desk_nav()}
 {_audit_block(v)}
 {_cycle_control_block(v.cycle_controls)}
-{_pitch_block(pitch_text, v.voice)}
+{_pitch_block(v.voice)}
 {_walk_stage(v)}
 <section class="desk-stage" data-stage="questions" id="stage-questions">
   <p class="stage-kicker">Friday desk · 2 of 4</p>

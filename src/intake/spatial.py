@@ -3,7 +3,6 @@
 The model names the surface and zone. This module clusters photos along the
 auctioneer's walk so multi-angle and under-table runs become one lot.
 """
-import hashlib
 import json
 from dataclasses import dataclass
 from enum import Enum
@@ -285,8 +284,6 @@ def merge_reshoots(
     groups: list[LotGroup],
     edges: set[frozenset[str]],
 ) -> list[LotGroup]:
-    parent = {id(g): g for g in groups}
-
     def group_of(photo_id: str) -> LotGroup | None:
         for g in groups:
             if photo_id in g.photo_ids:

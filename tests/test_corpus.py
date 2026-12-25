@@ -11,7 +11,6 @@ because "which lots did we skip" is the question a bad sourcing sheet cannot
 answer afterwards.
 """
 
-import pytest
 
 from scripts.run_vertex_pipeline import select_appraisal_candidates
 

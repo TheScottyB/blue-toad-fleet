@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.appraiser.grounded_batch import run_grounded_pricing_batch
-from scripts.run_vertex_pipeline import REFERENCE_COMPS
+from src.pipeline import REFERENCE_COMPS
 
 DATA = ROOT / "data" / "aug22_gallery_4160518"
 CACHE = DATA / "grounded_prices.json"

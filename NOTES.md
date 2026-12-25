@@ -128,7 +128,7 @@ still refuses to publish.
 * **Observed:** BT-181 (photo 181, "estate costume jewelry") is a **close-up of trays 12 and 14** already captured in BT-002 (photo 002). Matching invariants: gold-tone flat-link necklace, gold coin charm bracelet, green enamel Christmas tree brooch, blue lapis-glass round pendant, blue-edged black velvet tray on concrete slab.
 * **Root cause:** Trajectory clustering merges *sequence-adjacent* photos. These sit **179 frames apart** — the auctioneer returned to the same table later in the shoot. Co-visibility margin scan did not fire because the close-up crops out all peripheral goods.
 * **Impact if unfixed:** $28.75 all-in paid twice for the same trays, plus a self-competing absentee bid at the block.
-* **Fix owed:** add a **non-adjacent perceptual-hash pass** over accepted lots within a category before the sheet is emitted. Sequence distance must not gate dedup.
+* **Fix owed:** add a **non-adjacent perceptual-hash pass** over accepted lots within a category before the sheet is emitted. Sequence distance must not gate dedup. *(Current mitigation: `reshoot_edges.json` reviewed embedding edges + `puzzle_loop` + `/walk` operator edge review now handle non-adjacent views.)*
 
 ### Comp Coverage Gap
 * BT-002 / BT-087 / BT-181 carried **no entries in `grounded_prices.json`** (46 grounded lots, none of them). Their $25 maxes derived from `value_magnitude_hint` alone — a model prior, not sold comps. This is ADR-003 behaving correctly (honest refusal) but the **bid sheet did not surface the distinction**, so ungrounded guesses sat next to grounded comps at identical confidence.
@@ -148,7 +148,7 @@ still refuses to publish.
 ## 6. Session Close-Out & Archive Snapshot (2026-11-22)
 
 * **Security & Intake Consolidation:** Merged `security_audit_system` (`c5cc585`) onto `master` alongside the EstateSales.NET cacher refactor (`bb66ace`, which retired `src/intake/estatesales.py` into `scripts/cache_estatesales.py`). Ported the C-02 SSRF allowlists (`picturescdn.estatesales.net`, `estatesales.net`), redirected-host checks, path-confinement guards, and bounded HTML/image read limits (`16 MiB` / `32 MiB`) into `scripts/cache_estatesales.py` and `scripts/cache_gallery.py`.
-* **Historical September Data Archived:** Committed the Sep 4 refreshed `data/sep5_gallery_4160519/manifest.json` (`410` photos / `294` captioned; `docs/DEVPOST.md` retains its Aug 29 submitted `414`-photo snapshot) and Sep 18 / Sep 25 Seller Hub comp PNGs (`data/comps/2026-09-18/`, `data/comps/2026-09-25/`), removing the empty `data/comps/__probe_nonexistent__/` directory.
+* **Historical September Data Archived:** Committed the Sep 4 refreshed `data/sep5_gallery_4160519/manifest.json` (`410` photos / `294` captioned; the Aug 29 `414`-photo snapshot is preserved on tag `archive-2026-11-22`, as `docs/DEVPOST.md` was removed from `master` in `2368042`) and Sep 18 / Sep 25 Seller Hub comp PNGs (`data/comps/2026-09-18/`, `data/comps/2026-09-25/`), removing the empty `data/comps/__probe_nonexistent__/` directory.
 * **Cloud Run Parity Hold:** Live Cloud Run (`https://blue-toad-fleet-u5gvrqwvua-uc.a.run.app`) remains intentionally pinned at commit `0a6e85a` to preserve the Aug 29 Devpost submission parity release (verified `200 OK` / `healthy` on 2026-11-22). Any future deploy from `master` will ship the `c5cc585` security hardening.
 * **Archive Tag & Branch Hygiene:** Tagged `archive-2026-11-22` on `master`, removed merged worktree `security_audit_system` and stale branches/refs (`claude/sep5-gallery-4160519`, `origin/feat/puzzle-solver`, `refs/remotes/sep5/master`).
 
@@ -158,3 +158,11 @@ still refuses to publish.
 
 * **Hackathon Scaffolding Removed:** With the hackathon snapshot preserved at tag `archive-2026-11-22`, removed submission-only media, video scripts, Devpost/submission docs, probe artifacts, and judge-copy lock tests from `master` for ongoing operational development.
 * **Cloud Run Parity Hold Lifted:** Lifted the `0a6e85a` parity hold and redeployed `master` to Cloud Run (`blue-toad-fleet`, `us-central1`) so the live service ships `c5cc585` security hardening and current operational code.
+
+---
+
+## 8. Session close-out (2026-12-25)
+
+* Moved the Vertex pipeline and the August 22 workflow into `src/pipeline/` and shared browser capture code into `src/comps/cdp.py`. The scripts remain command-line entry points.
+* Consolidated the Gate console, operator revisions, durable desk state, cycle handling, and appraisal checks. Automatic re-appraisal after an answer remains open. See [the memory proposal](docs/MEMORY_STATE_PROPOSAL.md) for the current limits.
+* Updated push CI for `main` and added lint, capture script syntax, and demo checks alongside the Python suite and container build. The November archive tag preserves the earlier submission.

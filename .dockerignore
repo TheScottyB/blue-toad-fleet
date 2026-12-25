@@ -10,6 +10,7 @@ __pycache__
 !.env.example
 *credentials*.json
 artifacts
+demo/out
 docs/screenshots
 media
 node_modules

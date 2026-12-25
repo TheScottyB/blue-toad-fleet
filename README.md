@@ -44,6 +44,9 @@ make cycles
 
 # 4. Run the unit suite (the command reports the current count)
 make test
+
+# 5. Run the release gate (ruff lint + full unit suite)
+make release-check
 ```
 
 ---
@@ -192,7 +195,10 @@ Run service, which idempotently launches a Cloud Run Job. The job processes the
 cloud copy with Vertex AI, publishes its JSON/workbook/email artifacts back to
 the same cycle, and marks it active only after success. The chain is provisioned
 and test-covered end to end; no production cycle has yet been processed through it.
-Bid transmission remains a human action. See [`docs/CLOUD_CYCLES.md`](docs/CLOUD_CYCLES.md).
+When `ACTIVE.json` points to a published cloud cycle, `src/server.py`
+(`_load_published_cycle_bundle()`) serves it dynamically across `/`, `/walk`, and
+`/api/*`, falling back cleanly to the Aug-22 fixture when no cycle is active or
+if a manifest/blob is unreadable. Bid transmission remains a human action. See [`docs/CLOUD_CYCLES.md`](docs/CLOUD_CYCLES.md).
 <div align="center" style="margin-top: 8px;">
   <img src="docs/screenshots/03-curator-challenge.png" width="48%" alt="Curator Challenge Pitch" style="border-radius: 8px;" />
   <img src="docs/screenshots/05-the-sheet.png" width="48%" alt="Allocated Bid Sheet" style="border-radius: 8px;" />
@@ -212,42 +218,59 @@ blue-toad-fleet/
 │   ├── run_cycles.py           # 2-cycle cross-cycle learning demo
 │   └── build_console.py        # Static HTML Gate Console compiler
 ├── docs/                       # Architecture diagrams, specs, screenshots
+│   ├── BROKER.md               # Design proposal (unimplemented) for credential proxy
+│   ├── CAPABILITY_PROBE.md     # Super-resolution, appraisal & embedding probes
+│   ├── CLOUD_CYCLES.md         # Cloud Storage + Cloud Run Job cycle execution contract
+│   ├── DISTILLATION_SPEC.md    # Distillation & uniform puzzle architecture spec
+│   ├── MEMORY_STATE_PROPOSAL.md# Durable memory & Gate Console state reconciliation
+│   ├── PLAYBOOK-ebay-velocity.md  # Measured Seller Hub failures behind src/comps guards
 │   ├── architecture_diagram.png
 │   ├── app_icon.png
-│   ├── PLAYBOOK-ebay-velocity.md  # Measured Seller Hub failures behind src/comps guards
 │   └── screenshots/            # High-resolution UI captures
 ├── infra/                      # Cloud Run deployment scripts
 │   ├── deploy.sh               # Deploy service plus cycle infrastructure
 │   └── provision_cycles.sh     # Bucket, processor job, IAM, Eventarc
-├── scripts/                    # Live cycle runners & verification tools
+├── scripts/                    # CLI entrypoints & verification tools
+│   ├── cache_estatesales.py    # EstateSales.NET cacher with SSRF/size guards
+│   ├── cache_gallery.py        # AuctionZip gallery cacher with WAF/size guards
 │   ├── comps_mcp_server.py     # eBay Seller Hub comp connector (MCP stdio server)
 │   ├── comps_cli.py            # The same connector as a one-shot CLI
 │   ├── run_aug22_cycle.py      # Retired legacy writer (refuses with guidance)
 │   ├── run_july11_benchmark.py # Quarantined historical entry point (refuses)
+│   ├── run_vertex_pipeline.py  # Thin CLI wrapper over src/pipeline/
+│   ├── stage_cycle.py          # Immutable cloud cycle uploader & READY marker
 │   └── capture_screenshots.mjs # Automated Playwright dark-mode screenshot capture
 ├── src/                        # Core application code
 │   ├── appraisal/              # Question queue & cross-cycle keyed memory
-│   ├── appraiser/              # Vertex AI client, OpenAPI 3.0 schemas, prompts
-│   ├── assemble/               # Lot assembly & multi-angle merging
+│   ├── appraiser/              # Vertex AI client, OpenAPI 3.0 schemas, prompts, pricing
+│   ├── assemble/               # Lot assembly, absentee email & multi-angle merging
 │   ├── bidmath/                # Pure deterministic valuation & greedy allocator
-│   ├── comps/                  # eBay Seller Hub reads: absorption, comps, refusal guards
-│   ├── cycles/                 # Cloud Storage contract and Cloud Run Job worker
-│   ├── gate/                   # Gate Console UI renderer (pure HTML/CSS)
-│   ├── intake/                 # Manifest parsing, natural sort & spatial clustering
+│   ├── blue_toad/              # Provider-independent puzzle & processing core
+│   ├── comps/                  # eBay Seller Hub reads, CDP helper, refusal guards
+│   ├── cycles/                 # Cloud Storage contract, worker & Cloud Run Job launcher
+│   ├── evidence/               # Audit trail, absorption evidence & UsageTelemetry
+│   ├── gate/                   # Gate Console UI renderer, walk strip, curator pitch/voice
+│   ├── intake/                 # Manifest parsing, embeddings & spatial clustering
+│   ├── memory/                 # RuleStore protocol, FileRuleStore & FirestoreRuleStore
+│   ├── pipeline/               # Canonical pipeline runner & Aug-22 fixture helpers
 │   └── server.py               # Cloud Run FastAPI server & API endpoints
 ├── tests/                      # Comprehensive pytest suite; count reported by make test
 ├── Dockerfile                  # Container definition for Google Cloud Run
 ├── LICENSE                     # MIT License
 ├── Makefile                    # Standard developer workflow targets
+├── NOTES.md                    # Engineering logbook & Architecture Decision Records
+├── package.json                # Playwright/Node tooling manifest
 ├── pytest.ini                  # Root pytest configuration
-└── requirements.txt            # Production Python dependencies
+├── requirements.txt            # Production Python dependencies
+├── requirements-dev.txt        # Development & test Python dependencies
+└── ruff.toml                   # Ruff lint configuration (Python 3.14)
 ```
 
 ---
 
 ## Project History & Security
 
-Blue Toad Fleet originated during the August 2026 All Things Agentic Hackathon (through commit `0a6e85a`). The complete hackathon submission snapshot is preserved on tag `archive-2026-11-22`; subsequent commits on `master` refine the eBay Seller Hub JSON API comp connector and post-audit security hardening (`c5cc585`).
+Blue Toad Fleet originated during the August 2026 All Things Agentic Hackathon (through commit `0a6e85a`). Subsequent commits added the eBay Seller Hub JSON API comp connector and post-audit security hardening (`c5cc585`, merged at `7e71826`), and the complete hackathon submission snapshot was preserved on tag `archive-2026-11-22` (`a2e1b47`). Commit `2368042` then removed submission-only scaffolding from `master` for ongoing operational hardening.
 
 * **Operational Context:** The bid math and workflow implement the documented sourcing rules of Richmond General (Richmond, IL). Historical data references real sales receipts and auction manifests from Blue Toad Auctions (Genoa City, WI).
 * **Zero Leaked Secrets:** All API keys and GCP service credentials are managed via environment variables and Secret Manager; no private tokens are stored in this repository.
