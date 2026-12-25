@@ -3,3 +3,4 @@ matplotlib>=3.8.0
 pillow>=10.0.0
 hypothesis>=6.100
 ruff>=0.12
+httpx>=0.28.1
